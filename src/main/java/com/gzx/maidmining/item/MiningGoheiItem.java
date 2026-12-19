@@ -32,6 +32,12 @@ public class MiningGoheiItem extends Item {
 
     private static final String KEY_A = "CornerA";
     private static final String KEY_B = "CornerB";
+    private static final String AREA_DIM = "MiningAreaDim";
+
+    public static boolean localArea(ItemStack stack, net.minecraft.world.level.Level level) {
+        var tag = stack.getOrDefault(DataComponents.CUSTOM_DATA,CustomData.EMPTY).copyTag();
+        return level.dimension().location().toString().equals(tag.getString(AREA_DIM));
+    }
 
     public MiningGoheiItem(Properties properties) {
         super(properties);
@@ -49,11 +55,18 @@ public class MiningGoheiItem extends Item {
         // 右键「女仆矿业工作站」= 把工作站绑定到御币上
         if (context.getLevel().getBlockState(pos).getBlock() instanceof com.gzx.maidmining.block.MiningStationBlock) {
             setCorner(stack, "Station", pos);
+            var binding = stack.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY).copyTag();
+            binding.putString("StationDim", context.getLevel().dimension().location().toString());
+            stack.set(DataComponents.CUSTOM_DATA, CustomData.of(binding));
             player.displayClientMessage(Component.literal("工作站已绑定：" + fmt(pos) + "（右键女仆时一起交给她）"), true);
             return InteractionResult.SUCCESS;
         }
 
         if (player.isShiftKeyDown()) {
+            var area = stack.getOrDefault(DataComponents.CUSTOM_DATA,CustomData.EMPTY).copyTag();
+            area.remove(KEY_B);
+            area.putString(AREA_DIM, context.getLevel().dimension().location().toString());
+            stack.set(DataComponents.CUSTOM_DATA,CustomData.of(area));
             setCorner(stack, KEY_A, pos);
             player.displayClientMessage(Component.literal("起点已记录：" + fmt(pos)), true);
             return InteractionResult.SUCCESS;
@@ -62,6 +75,10 @@ public class MiningGoheiItem extends Item {
         BlockPos a = getCorner(stack, KEY_A);
         if (a == null) {
             player.displayClientMessage(Component.literal("先 Shift+右键 设定起点"), true);
+            return InteractionResult.SUCCESS;
+        }
+        if (!localArea(stack,context.getLevel())) {
+            player.displayClientMessage(Component.literal("起点维度不符或未记录，请在本维度重新选择起点"),true);
             return InteractionResult.SUCCESS;
         }
         setCorner(stack, KEY_B, pos);
@@ -83,35 +100,41 @@ public class MiningGoheiItem extends Item {
         }
         BlockPos station = getCorner(stack, "Station");
         if (station != null) {
-            maid.getPersistentData().putIntArray("maidmining_station",
-                    new int[]{station.getX(), station.getY(), station.getZ()});
-            // 把工作站设为她的"家"，范围覆盖整片工作区：
-            // 这样车万女仆的「跟随主人」行为不会把她传送到玩家身边。
-            BlockPos c1 = getCorner(stack, KEY_A);
-            BlockPos c2 = getCorner(stack, KEY_B);
-            // 家的半径要盖住「工作站到区域最远角」的全部距离，
-            // 否则她一走出范围就会被车万女仆拉回工作站。
-            // 直接把家的范围放大到"等于没有距离限制"：
-            // 车万女仆只在她「跑出家的范围」时才把她拉回来，范围够大就不会触发。
-            int radius = 256;
-            com.gzx.maidmining.ai.MineBehavior.suppressTeleport(maid, 60);
-            maid.restrictTo(station, radius);
-            // home 模式必须开着：TML 的跟随行为在 !isHomeModeEnable() 时才会传送她
-            maid.setHomeModeEnable(true);
-            player.displayClientMessage(Component.literal(
-                    "工作站已设为她的家：" + fmt(station) + "（范围半径 " + radius + " 格，不会被传送）"), true);
+            String dim = stack.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY).copyTag().getString("StationDim");
+            if ((!dim.isEmpty() && !dim.equals(player.level().dimension().location().toString()))
+                    || !player.level().hasChunkAt(station)
+                    || !(player.level().getBlockEntity(station) instanceof com.gzx.maidmining.block.MiningStationBlockEntity be)) {
+                player.displayClientMessage(Component.literal("工作站不在当前维度、未加载或已拆除，请检查绑定"), true);
+                return InteractionResult.SUCCESS;
+            }
+            if (be.isAutoStation()) {
+                if (!com.gzx.maidmining.world.AutoReturn.confirmSite(maid, station)) {
+                    player.displayClientMessage(Component.literal("返程点缺失，请带女仆到距站超过4格的新矿点，再用御币右键她"), true);
+                    return InteractionResult.SUCCESS;
+                }
+                com.gzx.maidmining.world.AutoReturn.resume(maid);
+                com.gzx.maidmining.world.StationAssign.assignAuto(maid, station);
+                player.displayClientMessage(Component.literal("已绑定自主采矿站 " + fmt(station)), true);
+                return InteractionResult.SUCCESS;
+            }
+            if (getCorner(stack,KEY_A) != null && !localArea(stack,player.level())) {
+                player.displayClientMessage(Component.literal("区域维度不符或未记录，请重新圈地"),true);
+                return InteractionResult.SUCCESS;
+            }
+            com.gzx.maidmining.world.StationAssign.bind(maid, station);
+            player.displayClientMessage(Component.literal("已绑定工作站 " + fmt(station)), true);
         }
-
         BlockPos a = getCorner(stack, KEY_A);
         BlockPos b = getCorner(stack, KEY_B);
         if (a == null || b == null) {
             player.displayClientMessage(Component.literal("这块地还没圈好（先定起点和终点）"), true);
             return InteractionResult.SUCCESS;
         }
-        maid.getPersistentData().putIntArray(EntityMaidArea.TAG, EntityMaidArea.of(a, b));
-
-
-        com.gzx.maidmining.ai.MineBehavior.forceRefresh(maid);
+        if (maid.level() != player.level() || !localArea(stack,player.level())) {
+            player.displayClientMessage(Component.literal("区域维度不符或未记录，请重新圈地"),true);
+            return InteractionResult.SUCCESS;
+        }
+        com.gzx.maidmining.world.StationAssign.assignDirect(maid, station, a, b);
         MaidMining.debug("[debug] 区域已交给女仆 {}：{} → {}", maid.getUUID(), a, b);
         player.displayClientMessage(Component.literal("这块地交给她了：" + fmt(a) + " → " + fmt(b)), true);
         return InteractionResult.SUCCESS;

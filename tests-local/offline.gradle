@@ -1,0 +1,21 @@
+allprojects {
+    afterEvaluate {
+        def cfg = configurations.findByName("neoForgeConfigOnly")
+        if (cfg != null) {
+            cfg.dependencies.clear()
+            dependencies.add("neoForgeConfigOnly", project.files(project.file("tests-local/.run/config.json")))
+        }
+    }
+}
+allprojects {
+    configurations.configureEach {
+        exclude group:'net.neoforged', module:'DevLaunch'
+    }
+    tasks.register('offlineTestCP') {
+        dependsOn 'classes', 'prepareGameTestServerRun'
+        doLast {
+            def paths=sourceSets.main.runtimeClasspath.asPath
+            file('tests-local/.run/test.args').text='-cp\n"'+paths.replace('\\','/')+'"\n'
+        }
+    }
+}

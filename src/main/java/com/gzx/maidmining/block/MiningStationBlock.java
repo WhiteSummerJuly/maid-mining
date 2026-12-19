@@ -35,6 +35,11 @@ public class MiningStationBlock extends Block implements EntityBlock {
         super(properties);
     }
 
+    /** 是不是「自主采矿站」（子类覆盖成 true） */
+    public boolean isAutoStation() {
+        return false;
+    }
+
     public static boolean isStation(Level level, BlockPos pos) {
         return level.getBlockState(pos).getBlock() instanceof MiningStationBlock;
     }
@@ -57,7 +62,7 @@ public class MiningStationBlock extends Block implements EntityBlock {
             if (!level.isClientSide()) {
                 // 老版本放的方块没有方块实体 → 这里补建，否则御币没地方放
                 if (level.getBlockEntity(pos) == null) {
-                    level.setBlockEntity(new MiningStationBlockEntity(pos, state));
+                    level.setBlockEntity(newBlockEntity(pos, state));
                 }
                 player.openMenu(new SimpleMenuProvider(
                         (id, inv, p) -> new StationMenu(id, inv, pos),
@@ -77,18 +82,38 @@ public class MiningStationBlock extends Block implements EntityBlock {
             if (!level.isClientSide() && level instanceof ServerLevel serverLevel) {
                 List<EntityMaid> maids = serverLevel.getEntitiesOfClass(EntityMaid.class,
                         new AABB(pos).inflate(64.0D));
-                int moved = 0;
+                int moved = 0, failed = 0;
                 for (EntityMaid maid : maids) {
-                    maid.teleportTo(pos.getX() + 0.5D, pos.getY() + 1.0D, pos.getZ() + 0.5D);
-                    maid.getNavigation().stop();
-                    com.gzx.maidmining.ai.MineBehavior.suppressTeleport(maid, 60);
-                    moved++;
+                    // 只召回「属于这个站」的女仆
+                    if (!com.gzx.maidmining.world.StationAssign.boundTo(maid, pos)) {
+                        continue;
+                    }
+                    if (com.gzx.maidmining.ai.MineBehavior.recall(maid, pos)) moved++;
+                    else failed++;
                 }
                 player.displayClientMessage(Component.literal(
-                        moved == 0 ? "附近没有女仆" : "已召回 " + moved + " 只女仆"), false);
+                        moved + failed == 0 ? "附近没有绑定本站的女仆" : "已召回 " + moved + " 只女仆" + (moved > 0 && isAutoStation() ? "，用本站御币或停工后复工恢复自主采矿" : "")), false);
+                if (failed > 0) player.displayClientMessage(net.minecraft.network.chat.Component.literal(
+                        failed + " 只女仆未召回，请清理站顶或附近的落脚空间"),false);
             }
             return ItemInteractionResult.sidedSuccess(level.isClientSide());
         }
         return ItemInteractionResult.PASS_TO_DEFAULT_BLOCK_INTERACTION;
+    }
+
+
+    /** 挖掉时把方块实体里的御币（内容物）吐出来，别跟着方块一起消失 */
+    @Override
+    protected void onRemove(BlockState state, Level level, BlockPos pos, BlockState newState, boolean movedByPiston) {
+        if (!level.isClientSide() && !state.is(newState.getBlock())
+                && level.getBlockEntity(pos) instanceof MiningStationBlockEntity be) {
+            ItemStack gohei = be.inventory().getStackInSlot(MiningStationBlockEntity.SLOT_GOHEI);
+            if (!gohei.isEmpty()) {
+                net.minecraft.world.Containers.dropItemStack(level, pos.getX() + 0.5D, pos.getY() + 0.5D,
+                        pos.getZ() + 0.5D, gohei.copy());
+                be.inventory().setStackInSlot(MiningStationBlockEntity.SLOT_GOHEI, ItemStack.EMPTY);
+            }
+        }
+        super.onRemove(state, level, pos, newState, movedByPiston);
     }
 }

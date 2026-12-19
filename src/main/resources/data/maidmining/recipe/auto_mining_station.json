@@ -1,0 +1,17 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    " P ",
+    "PSP",
+    " P "
+  ],
+  "key": {
+    "P": { "item": "minecraft:iron_pickaxe" },
+    "S": { "item": "maidmining:mining_station" }
+  },
+  "result": {
+    "id": "maidmining:auto_mining_station",
+    "count": 1
+  }
+}

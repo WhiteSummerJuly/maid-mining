@@ -1,0 +1,7 @@
+{
+  "replace": false,
+  "values": [
+    "maidmining:mining_station",
+    "maidmining:auto_mining_station"
+  ]
+}

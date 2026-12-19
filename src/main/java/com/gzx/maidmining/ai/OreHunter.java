@@ -94,22 +94,22 @@ final class OreHunter {
         int yDown = Math.max(level.getMinBuildHeight(), center.getY() - 20);
         int yUp = Math.min(level.getMaxBuildHeight() - 1, center.getY() + 20);
 
-        for (int y = yDown; y <= yUp; y++) {
-            for (int x = center.getX() - radius; x <= center.getX() + radius; x++) {
-                for (int z = center.getZ() - radius; z <= center.getZ() + radius; z++) {
-                    if (bounds != null) {
-                        if (x < bounds[0].getX() || x > bounds[1].getX()
-                                || z < bounds[0].getZ() || z > bounds[1].getZ()) {
-                            continue;
-                        }
-                    }
-                    BlockState st = level.getBlockState(new BlockPos(x, y, z));
-                    if (st.isAir()) {
-                        continue;      // 空气直接跳过，省得白算
-                    }
-                    if (isOre(st) && passTier(st, tier)) {
-                        found.add(new BlockPos(x, y, z));
-                    }
+        int x0 = center.getX() - radius, x1 = center.getX() + radius;
+        int z0 = center.getZ() - radius, z1 = center.getZ() + radius;
+        if (bounds != null) {
+            x0 = Math.max(x0, bounds[0].getX());
+            x1 = Math.min(x1, bounds[1].getX());
+            z0 = Math.max(z0, bounds[0].getZ());
+            z1 = Math.min(z1, bounds[1].getZ());
+        }
+        // 每列只检查一次区块。扫描时复用坐标，加入清单时再复制。
+        BlockPos.MutableBlockPos cell = new BlockPos.MutableBlockPos();
+        for (int x = x0; x <= x1; x++) {
+            for (int z = z0; z <= z1; z++) {
+                if (!level.hasChunkAt(cell.set(x, yDown, z))) continue;
+                for (int y = yDown; y <= yUp; y++) {
+                    BlockState st = level.getBlockState(cell.set(x, y, z));
+                    if (!st.isAir() && isOre(st) && passTier(st, tier)) found.add(cell.immutable());
                 }
             }
         }
@@ -120,15 +120,15 @@ final class OreHunter {
     }
 
     /** 顺着矿脉扩：把这块周围同类型的矿都加进去 */
-    static void expandVein(ServerLevel level, BlockPos pos, Set<BlockPos> out, int limit) {
-        BlockState base = level.getBlockState(pos);
-        String baseName = base.getBlock().toString();
+    static void expandVein(ServerLevel level, BlockPos pos, BlockState before, Set<BlockPos> out, int limit, BlockPos[] bounds) {
+        if (!isOre(before)) return;
         Set<BlockPos> seen = new HashSet<>();
-        List<BlockPos> queue = new ArrayList<>();
+        var queue = new java.util.ArrayDeque<BlockPos>();
         queue.add(pos);
         seen.add(pos);
-        while (!queue.isEmpty() && out.size() < limit) {
-            BlockPos cur = queue.remove(0);
+        int added = 0;
+        while (!queue.isEmpty() && added < limit) {
+            BlockPos cur = queue.removeFirst();
             for (int dx = -1; dx <= 1; dx++) {
                 for (int dy = -1; dy <= 1; dy++) {
                     for (int dz = -1; dz <= 1; dz++) {
@@ -136,17 +136,10 @@ final class OreHunter {
                             continue;
                         }
                         BlockPos n = cur.offset(dx, dy, dz);
-                        if (seen.contains(n)) {
-                            continue;
-                        }
-                        seen.add(n);
-                        BlockState st = level.getBlockState(n);
-                        if (st.isAir()) {
-                            continue;
-                        }
-                        if (st.getBlock().toString().equals(baseName)) {
-                            out.add(n);
-                            queue.add(n);
+                        if (!seen.add(n) || !level.hasChunkAt(n) || !MineBehavior.inFootprint(n, bounds)) continue;
+                        if (level.getBlockState(n).is(before.getBlock())) {
+                            if (out.add(n) && ++added >= limit) return;
+                            queue.addLast(n);
                         }
                     }
                 }

@@ -8,7 +8,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.state.BlockState;
-import net.neoforged.neoforge.items.ItemStackHandler;
+import net.neoforged.neoforge.items.IItemHandlerModifiable;
 
 /**
  * 「搭台阶向上」——用背包里的方块给自己铺楼梯，爬回地面。
@@ -33,10 +33,10 @@ final class BridgeUp {
 
     /** 背包里有没有能放的方块 */
     static boolean hasBlocks(EntityMaid maid) {
-        return BlockPicking.findSlot(maid.getMaidInv()) >= 0;
+        return BlockPicking.findSlot(maid.getAvailableBackpackInv()) >= 0;
     }
 
-    private static int findBlockSlot(ItemStackHandler inv) {
+    private static int findBlockSlot(IItemHandlerModifiable inv) {
         return BlockPicking.findSlot(inv);
     }
 
@@ -60,7 +60,7 @@ final class BridgeUp {
             return false;
         }
 
-        ItemStackHandler inv = maid.getMaidInv();
+        IItemHandlerModifiable inv = maid.getAvailableBackpackInv();
         int slot = findBlockSlot(inv);
         if (slot < 0) {
             return false;   // 没有方块可用
@@ -78,10 +78,10 @@ final class BridgeUp {
             return false;
         }
         if (level.getBlockState(pillarAt).isAir()
-                && free3(level, pillarAt.above())
+                && free3(level, pillarAt.above()) && free3(level, pillarAt.above(2))
                 && level.getBlockState(pillarAt.below()).isSolid()) {
-            level.setBlock(pillarAt, state, 3);
-            PlacedTracker.record(level, pillarAt, state.getBlock(), maid.getUUID());
+            if (!MineBehavior.allowPlacement(level, maid, pillarAt) || !level.setBlock(pillarAt, state, 3)) return false;
+            PlacedTracker.record(level, pillarAt, state, maid.getUUID());
             stack.shrink(1);
             if (stack.isEmpty()) {
                 inv.setStackInSlot(slot, ItemStack.EMPTY);
@@ -89,7 +89,7 @@ final class BridgeUp {
             maid.setPos(pillarAt.getX() + 0.5D, pillarAt.getY() + 1.0D, pillarAt.getZ() + 0.5D);
             maid.getNavigation().stop();
             maid.fallDistance = 0.0F;
-            MaidMining.LOGGER.info("[debug] 垫高一步 {}", pillarAt);
+            MaidMining.debug("[debug] 垫高一步 {}", pillarAt);
             return true;
         }
 
@@ -106,12 +106,12 @@ final class BridgeUp {
             if (!level.getBlockState(step).isAir()) {
                 continue;
             }
-            if (!level.getBlockState(step.above()).isAir()) {
+            if (!free3(level, step.above()) || !free3(level, step.above(2))) {
                 continue;   // 头顶要有空间，不然站不进去
             }
             // 放方块（别放在她身上）并记下来，回站后收掉
-            level.setBlock(step, state, 3);
-            PlacedTracker.record(level, step, state.getBlock(), maid.getUUID());
+            if (!MineBehavior.allowPlacement(level, maid, step) || !level.setBlock(step, state, 3)) return false;
+            PlacedTracker.record(level, step, state, maid.getUUID());
             stack.shrink(1);
             if (stack.isEmpty()) {
                 inv.setStackInSlot(slot, ItemStack.EMPTY);
@@ -128,8 +128,8 @@ final class BridgeUp {
         BlockPos feet = maid.blockPosition();
         if (level.getBlockState(feet).isAir() && level.getBlockState(feet.above()).isAir()
                 && level.getBlockState(feet.above(2)).isAir()) {
-            level.setBlock(feet, state, 3);
-            PlacedTracker.record(level, feet, state.getBlock(), maid.getUUID());
+            if (!MineBehavior.allowPlacement(level, maid, feet) || !level.setBlock(feet, state, 3)) return false;
+            PlacedTracker.record(level, feet, state, maid.getUUID());
             stack.shrink(1);
             if (stack.isEmpty()) {
                 inv.setStackInSlot(slot, ItemStack.EMPTY);

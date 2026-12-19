@@ -20,10 +20,43 @@ java {
     toolchain.languageVersion = JavaLanguageVersion.of(21)
 }
 
+tasks.jar {
+    from("LICENSE")
+    isPreserveFileTimestamps = false
+    isReproducibleFileOrder = true
+}
+
+val observations = providers.gradleProperty("observations").isPresent
+val recheck = providers.gradleProperty("recheck").isPresent || observations
+val integration = providers.gradleProperty("integration").isPresent
+if (integration) {
+    if (System.getProperty("os.name").startsWith("Windows")) {
+        configurations.configureEach {
+            exclude(group = "io.netty", module = "netty-transport-native-epoll")
+        }
+    }
+    layout.buildDirectory.set(file("build-gametest"))
+    sourceSets.main {
+        java.srcDir("src/gametest/java")
+        if (observations) java.srcDir("tests-local/observations")
+        // Separate test worlds prevent unrelated ores from affecting autonomous search tests.
+        if (recheck) java.exclude("**/MiningTests.java", "**/AuditTests.java", "**/FurnaceTests.java", "**/StabilityTests.java")
+        else java.exclude("**/FurtherTests.java")
+        resources.srcDir("src/gametest/resources")
+    }
+}
+
 neoForge {
     version = neoforge_version
 
     runs {
+        if (integration) {
+            register("gameTestServer") {
+                type = "gameTestServer"
+                gameDirectory = file("run-gametest")
+                systemProperty("neoforge.enabledGameTestNamespaces", "maidmining")
+            }
+        }
         register("client") {
             client()
             gameDirectory = file("run/")
@@ -59,7 +92,9 @@ repositories {
 
 dependencies {
     // 车万女仆（TML）：本地 jar，只编译期需要
-    compileOnly(files(fileTree("libs") { include("*.jar") }))
+    val maid = files(fileTree("libs") { include("*.jar") })
+    compileOnly(maid)
+    if (integration) runtimeOnly(maid)
 }
 
 tasks.withType<JavaCompile>().configureEach {

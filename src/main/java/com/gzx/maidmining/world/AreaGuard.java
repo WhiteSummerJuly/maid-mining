@@ -58,6 +58,10 @@ public class AreaGuard {
     }
 
     private static void guard(ServerLevel level, EntityMaid maid, int[] a) {
+        if (StationAssign.paused(maid)) {
+            maid.getNavigation().stop();
+            return;
+        }
         int minX = Math.min(a[0], a[3]);
         int minY = Math.min(a[1], a[4]);
         int minZ = Math.min(a[2], a[5]);
@@ -76,31 +80,9 @@ public class AreaGuard {
         if (!maid.isHomeModeEnable()) {
             maid.setHomeModeEnable(true);
         }
-        // 日程位置必须跟着她走 —— 车万女仆每 40 tick 会用「配置里的半径（默认 12）」
-        // 重新 restrictTo，然后判断"离家远不远"，远了就传送。
-        // 把家设成她当前站的地方，就永远不会被判成"离家太远"。
+        // 巡逻只使用工作位置。睡觉与休息位置由玩家维护。
         var sp = maid.getSchedulePos();
-        if (sp != null) {
-            BlockPos here = maid.blockPosition();
-            if (!here.equals(sp.getWorkPos())) {
-                sp.setWorkPos(here);
-            }
-            if (!here.equals(sp.getIdlePos())) {
-                sp.setIdlePos(here);
-            }
-            if (!here.equals(sp.getSleepPos())) {
-                sp.setSleepPos(here);
-            }
-            if (!sp.isConfigured()) {
-                sp.setConfigured(true);
-            }
-        }
-
-        // 工作站点了「一键停工」→ 不巡逻，老实站着
-        if (maid.getPersistentData().getBoolean("maidmining_paused")) {
-            maid.getNavigation().stop();
-            return;
-        }
+        if (sp != null && !center.equals(sp.getWorkPos())) sp.setWorkPos(center);
 
         // ---- 巡逻 ----
         if (maid.getTarget() != null || maid.isMaidInSittingPose()) {

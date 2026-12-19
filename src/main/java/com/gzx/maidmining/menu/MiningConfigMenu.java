@@ -29,11 +29,19 @@ public class MiningConfigMenu extends TaskConfigContainer {
     private final net.minecraft.world.entity.player.Player owner;
     private final ContainerData data;
 
+    /** 是不是「自主采矿」任务（自主任务没有模式这一项） */
+    public final boolean autoTask;
+
     public MiningConfigMenu(int containerId, Inventory playerInv, int maidId) {
+        this(containerId, playerInv, maidId, false);
+    }
+
+    public MiningConfigMenu(int containerId, Inventory playerInv, int maidId, boolean autoTask) {
         super(MaidMining.MINING_CONFIG_MENU.get(), containerId, playerInv, maidId);
+        this.autoTask = autoTask;
         this.maidId = maidId;
         this.owner = playerInv.player;
-        this.data = new SimpleContainerData(5);
+        this.data = new SimpleContainerData(6);
         addDataSlots(this.data);
     }
 
@@ -54,6 +62,7 @@ public class MiningConfigMenu extends TaskConfigContainer {
                         ? (tag.getBoolean("maidmining_torch_enabled") ? 1 : 0) : 1);
                 data.set(3, tag.getInt("maidmining_mode"));
                 data.set(4, tag.getInt("maidmining_ore_tier"));
+                data.set(5, autoTask ? 1 : 0);
             }
         }
         super.broadcastChanges();
@@ -84,7 +93,7 @@ public class MiningConfigMenu extends TaskConfigContainer {
             case 2 -> up = Math.min(60, up + 10);
             case 3 -> up = Math.max(0, up - 10);
             case 4 -> torch = !torch;
-            case 5 -> mode = mode == 0 ? 1 : 0;
+            case 5 -> mode = autoTask ? mode : (mode + 1) % 2;
             case 6 -> tier = (tier + 1) % 3;
             default -> {
                 return false;
@@ -95,7 +104,12 @@ public class MiningConfigMenu extends TaskConfigContainer {
         tag.putBoolean("maidmining_torch_enabled", torch);
         tag.putInt("maidmining_mode", mode);
         tag.putInt("maidmining_ore_tier", tier);
-        MaidMining.debug("[debug] 界面设置：深度={} 向上={} 火把={}", depth, up, torch);
+        // 自主任务由行为在下一次 tick 更新矿种，不打断回站和卸货。
+        if (!MaidMining.isAutoTask(maid) && buttonId != 4 && !(autoTask && buttonId == 5)) {
+            com.gzx.maidmining.ai.MineBehavior.forceRefresh(maid);
+        }
+        MaidMining.LOGGER.info("[设置] 深度={} 向上={} 火把={} 模式={} 矿种={}",
+                depth, up, torch ? "开" : "关", mode, tier);
         return true;
     }
 }

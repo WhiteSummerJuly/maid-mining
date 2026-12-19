@@ -7,5 +7,10 @@
   "itemGroup.maidmining": "Maid Mining",
   "block.maidmining.mining_station": "Mining Station",
   "item.maidmining.mining_station": "Mining Station",
-  "item.maidmining.mining_badge": "Mining Badge"
+  "item.maidmining.mining_badge": "Mining Badge",
+  "task.maidmining.auto_mining": "Auto Mining",
+  "maidmining.task.auto_mining": "Auto Mining",
+  "maidmining.task.auto_mining.desc": "No area needed: hunts ores around the station, tunnels to them, digs down when none are near, and teleports back to deposit.",
+  "block.maidmining.auto_mining_station": "Auto Mining Station",
+  "item.maidmining.auto_mining_station": "Auto Mining Station"
 }

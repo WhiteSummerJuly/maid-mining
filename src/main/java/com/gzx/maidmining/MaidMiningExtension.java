@@ -17,7 +17,9 @@ public class MaidMiningExtension implements ILittleMaid {
     @Override
     public void addMaidTask(TaskManager manager) {
         manager.add(MaidMining.MINING_TASK);
-        MaidMining.LOGGER.info("已注册女仆任务：{}", MaidMining.MINING_TASK.getUid());
+        manager.add(MaidMining.AUTO_MINING_TASK);
+        MaidMining.LOGGER.info("已注册女仆任务：{} / {}",
+                MaidMining.MINING_TASK.getUid(), MaidMining.AUTO_MINING_TASK.getUid());
     }
 
     /** 注册饰品：矿区工牌 */

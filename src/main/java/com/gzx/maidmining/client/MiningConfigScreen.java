@@ -59,7 +59,8 @@ public class MiningConfigScreen extends MaidTaskConfigGui<MiningConfigMenu> {
         int by = baseAbsY(this.topPos);
 
         // 表头标题（贴图 y4..38 是空着的表头区）
-        g.drawString(this.font, "采矿设置", bx + 8, by + 14, 0x3F3F3F, false);
+        g.drawString(this.font, this.menu.data().get(5) != 0 ? "自主采矿设置" : "采矿设置",
+                bx + 8, by + 14, 0x3F3F3F, false);
 
         int depth = this.menu.data().get(0);
         int up = this.menu.data().get(1);
@@ -69,7 +70,7 @@ public class MiningConfigScreen extends MaidTaskConfigGui<MiningConfigMenu> {
         int tier = this.menu.data().get(4);
         String[] names = {"向下深度", "向上高度", "火把", "模式", "矿种"};
         String[] values = {String.valueOf(depth), String.valueOf(up),
-                torch != 0 ? "开" : "关", mode == 1 ? "找矿" : "清理",
+                torch != 0 ? "开" : "关", this.menu.data().get(5) != 0 ? "自主（固定）" : (mode == 0 ? "清理" : "找矿"),
                 tier == 0 ? "全部" : tier == 1 ? "铁以上" : "稀有"};
 
         for (int i = 0; i < 5; i++) {

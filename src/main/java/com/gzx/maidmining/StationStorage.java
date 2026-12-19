@@ -11,7 +11,6 @@ import net.minecraft.world.item.TieredItem;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.neoforged.neoforge.capabilities.Capabilities;
 import net.neoforged.neoforge.items.IItemHandler;
-import net.neoforged.neoforge.items.ItemStackHandler;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -55,6 +54,10 @@ public final class StationStorage {
                     if (be == null) {
                         continue;
                     }
+                    // 熔炉不是箱子：卸货时往里塞会把泥土、圆石全塞进输入槽
+                    if (be instanceof net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity) {
+                        continue;
+                    }
                     IItemHandler handler = level.getCapability(Capabilities.ItemHandler.BLOCK, pos, null);
                     if (handler != null) {
                         list.add(handler);
@@ -71,11 +74,13 @@ public final class StationStorage {
         if (containers.isEmpty()) {
             return 0;
         }
-        ItemStackHandler inv = maid.getMaidInv();
+        // 仅卸货遍历旧版写入的隐藏格。新物品只进入当前装备开放的格子。
+        var inv = maid.getMaidInv();
+        int visible = maid.getAvailableBackpackInv().getSlots();
         int moved = 0;
         for (int slot = 0; slot < inv.getSlots(); slot++) {
             ItemStack stack = inv.getStackInSlot(slot);
-            if (stack.isEmpty() || keepInBag(stack)) {
+            if (stack.isEmpty() || (slot < visible && keepInBag(stack))) {
                 continue;
             }
             int before = stack.getCount();
@@ -83,6 +88,19 @@ public final class StationStorage {
             if (rest.getCount() != before) {
                 moved++;
                 inv.setStackInSlot(slot, rest.isEmpty() ? ItemStack.EMPTY : rest);
+            }
+        }
+        // 旧版全是食物的满包也能恢复。先把一格食物完整放回储物容器。
+        if (bagFull(maid)) {
+            for (int i = 0; i < visible; i++) {
+                var food = inv.getStackInSlot(i);
+                if (food.get(DataComponents.FOOD) == null) continue;
+                var rest = insertAll(containers, food);
+                if (rest.getCount() < food.getCount()) {
+                    inv.setStackInSlot(i, rest);
+                    moved++;
+                    if (rest.isEmpty()) break;
+                }
             }
         }
         return moved;
@@ -103,7 +121,7 @@ public final class StationStorage {
 
     /** 背包里食物总数 */
     public static int foodCount(EntityMaid maid) {
-        ItemStackHandler inv = maid.getMaidInv();
+        var inv = maid.getAvailableBackpackInv();
         int total = 0;
         for (int slot = 0; slot < inv.getSlots(); slot++) {
             ItemStack stack = inv.getStackInSlot(slot);
@@ -125,8 +143,10 @@ public final class StationStorage {
         if (containers.isEmpty()) {
             return 0;
         }
-        ItemStackHandler inv = maid.getMaidInv();
+        var inv = maid.getAvailableBackpackInv();
         int given = 0;
+        // 补给最多占可用背包的四分之一。6 格背包也能带一整组可堆叠食物。
+        int limit = Math.max(1, inv.getSlots()/4);
 
         for (IItemHandler h : containers) {
             for (int slot = 0; slot < h.getSlots() && given < need; slot++) {
@@ -139,12 +159,15 @@ public final class StationStorage {
                 if (taken.isEmpty()) {
                     continue;
                 }
-                ItemStack rest = insertIntoBag(inv, taken);
-                int actually = taken.getCount() - rest.getCount();
-                if (actually <= 0) {
-                    continue;
-                }
-                h.extractItem(slot, actually, false);
+                int capacity = taken.getCount() - putFood(inv, taken, limit, true).getCount();
+                if (capacity <= 0) continue;
+                ItemStack actual = h.extractItem(slot, capacity, false);
+                int count = actual.getCount();
+                ItemStack rest = ItemStack.isSameItemSameComponents(taken, actual)
+                        ? putFood(inv, actual, limit, false) : actual;
+                int actually = count - rest.getCount();
+                if (!rest.isEmpty()) rest = h.insertItem(slot, rest, false);
+                if (!rest.isEmpty()) net.minecraft.world.level.block.Block.popResource(level, station.above(), rest);
                 given += actually;
             }
             if (given >= need) {
@@ -154,10 +177,39 @@ public final class StationStorage {
         return given;
     }
 
-    private static ItemStack insertIntoBag(ItemStackHandler inv, ItemStack stack) {
+    // 食物格数限制只管新占的格子。先叠加已有食物，至少保留一个空格给矿物。
+    private static ItemStack putFood(IItemHandler inv, ItemStack food, int limit, boolean simulate) {
+        ItemStack rest = food.copy();
+        int empty = 0, used = 0;
+        for (int i = 0; i < inv.getSlots() && !rest.isEmpty(); i++) {
+            var slot = inv.getStackInSlot(i);
+            if (slot.isEmpty()) empty++;
+            else if (slot.get(DataComponents.FOOD) != null) {
+                used++;
+                if (ItemStack.isSameItemSameComponents(slot, rest))
+                    rest = inv.insertItem(i, rest, simulate);
+            }
+        }
+        for (int i = 0; i < inv.getSlots() && empty > 1 && used < limit && !rest.isEmpty(); i++) {
+            if (!inv.getStackInSlot(i).isEmpty()) continue;
+            int before = rest.getCount();
+            rest = inv.insertItem(i, rest, simulate);
+            if (rest.getCount() < before) {
+                empty--;
+                used++;
+            }
+        }
+        return rest;
+    }
+
+    private static ItemStack insertIntoBag(IItemHandler inv, ItemStack stack) {
+        return insertIntoBag(inv, stack, false);
+    }
+
+    private static ItemStack insertIntoBag(IItemHandler inv, ItemStack stack, boolean simulate) {
         ItemStack rest = stack.copy();
         for (int slot = 0; slot < inv.getSlots() && !rest.isEmpty(); slot++) {
-            rest = inv.insertItem(slot, rest, false);
+            rest = inv.insertItem(slot, rest, simulate);
         }
         return rest;
     }
@@ -176,12 +228,18 @@ public final class StationStorage {
 
     /** 把一份掉落塞进她背包；返回没塞进去的剩余 */
     public static ItemStack give(EntityMaid maid, ItemStack stack) {
-        return insertIntoBag(maid.getMaidInv(), stack);
+        return insertIntoBag(maid.getAvailableBackpackInv(), stack);
+    }
+
+    public static boolean bagFull(EntityMaid maid) {
+        var inv = maid.getAvailableBackpackInv();
+        for (int i=0; i<inv.getSlots(); i++) if (inv.getStackInSlot(i).isEmpty()) return false;
+        return true;
     }
 
     /** 背包是否基本满了（没有空位） */
     public static boolean bagNearlyFull(EntityMaid maid) {
-        ItemStackHandler inv = maid.getMaidInv();
+        var inv = maid.getAvailableBackpackInv();
         int empty = 0;
         for (int slot = 0; slot < inv.getSlots(); slot++) {
             if (inv.getStackInSlot(slot).isEmpty()) {

@@ -13,6 +13,7 @@ import net.minecraft.world.item.TooltipFlag;
 import net.minecraft.world.item.context.UseOnContext;
 
 import java.util.List;
+import net.minecraft.world.item.component.CustomData;
 
 /**
  * 矿区工牌（饰品）。
@@ -44,6 +45,10 @@ public class MiningBadgeItem extends Item {
             CompoundTag tag = stack.getOrDefault(DataComponents.CUSTOM_DATA,
                     net.minecraft.world.item.component.CustomData.EMPTY).copyTag();
             tag.putIntArray(KEY, new int[]{pos.getX(), pos.getY(), pos.getZ()});
+            tag.putString("StationDim", level.dimension().location().toString());
+            if (level.getBlockEntity(pos) instanceof com.gzx.maidmining.block.MiningStationBlockEntity be)
+                tag.putUUID("BadgeStationId",be.stationId());
+            tag.putBoolean("NewBinding", true);
             stack.set(DataComponents.CUSTOM_DATA, net.minecraft.world.item.component.CustomData.of(tag));
             if (context.getPlayer() != null) {
                 context.getPlayer().displayClientMessage(
@@ -74,5 +79,32 @@ public class MiningBadgeItem extends Item {
             return new BlockPos(v[0], v[1], v[2]);
         }
         return null;
+    }
+
+    /** 改工牌绑定的站（女仆被重新分配到别的站时用，避免工牌还指着老站） */
+    public static boolean local(ItemStack stack, net.minecraft.world.level.Level level) {
+        String dim = stack.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY).copyTag().getString("StationDim");
+        return dim.isEmpty() || dim.equals(level.dimension().location().toString());
+    }
+
+    public static boolean matches(ItemStack badge, com.gzx.maidmining.block.MiningStationBlockEntity be) {
+        var tag = badge.getOrDefault(DataComponents.CUSTOM_DATA,CustomData.EMPTY).copyTag();
+        return tag.hasUUID("BadgeStationId") ? be.stationId().equals(tag.getUUID("BadgeStationId"))
+                : be.acceptsLegacyBinding();
+    }
+
+    public static boolean pending(ItemStack stack) {
+        return stack.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY).copyTag().getBoolean("NewBinding");
+    }
+
+    public static void setStation(ItemStack stack, BlockPos pos, net.minecraft.world.level.Level level) {
+        CompoundTag tag = stack.getOrDefault(DataComponents.CUSTOM_DATA,
+                net.minecraft.world.item.component.CustomData.EMPTY).copyTag();
+        tag.putIntArray(KEY, new int[]{pos.getX(), pos.getY(), pos.getZ()});
+        tag.putString("StationDim", level.dimension().location().toString());
+        if (level.getBlockEntity(pos) instanceof com.gzx.maidmining.block.MiningStationBlockEntity be)
+            tag.putUUID("BadgeStationId",be.stationId());
+        tag.remove("NewBinding");
+        stack.set(DataComponents.CUSTOM_DATA, net.minecraft.world.item.component.CustomData.of(tag));
     }
 }

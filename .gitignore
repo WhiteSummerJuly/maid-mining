@@ -15,6 +15,9 @@ out/
 run/
 run-server/
 run-data/
+run-gametest/
+run-promaid/
+build-gametest/
 logs/
 
 # 本地依赖（车万女仆 jar 请自行获取，见 README）
@@ -31,3 +34,4 @@ _停用/
 # 系统
 .DS_Store
 Thumbs.db
+tests-local/.run/

@@ -44,7 +44,6 @@ public class MiningTask implements IMaidTask {
     public List<Pair<Integer, BehaviorControl<? super EntityMaid>>> createBrainTasks(EntityMaid maid) {
         MaidMining.debug("[debug] createBrainTasks 被调用！maid={}", maid.blockPosition());
         // 每次重新设定「采矿」任务都会走到这里 → 按她现在的位置刷新工作范围
-        MineBehavior.resetFor(maid);
 
         // 必须返回「可变」列表：TML 的 MaidBrain.registerWorkGoals 会往这个列表里继续 add
         List<Pair<Integer, BehaviorControl<? super EntityMaid>>> list = new ArrayList<>();

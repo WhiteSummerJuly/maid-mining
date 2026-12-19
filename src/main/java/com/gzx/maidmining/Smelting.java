@@ -7,7 +7,6 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.crafting.RecipeType;
 import net.minecraft.world.item.crafting.SingleRecipeInput;
 import net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity;
-import net.minecraft.world.level.block.entity.BlockEntity;
 import net.neoforged.neoforge.capabilities.Capabilities;
 import net.neoforged.neoforge.items.IItemHandler;
 
@@ -34,40 +33,67 @@ public final class Smelting {
     private Smelting() {
     }
 
-    /** 找工作站周围的熔炉 */
-    public static List<IItemHandler> findFurnaces(ServerLevel level, BlockPos station, int radius) {
-        List<IItemHandler> list = new ArrayList<>();
-        for (int dx = -radius; dx <= radius; dx++) {
-            for (int dy = -2; dy <= 2; dy++) {
-                for (int dz = -radius; dz <= radius; dz++) {
-                    BlockPos pos = station.offset(dx, dy, dz);
-                    BlockEntity be = level.getBlockEntity(pos);
-                    if (!(be instanceof AbstractFurnaceBlockEntity)) {
-                        continue;
-                    }
-                    IItemHandler h = level.getCapability(Capabilities.ItemHandler.BLOCK, pos, null);
-                    if (h != null) {
-                        list.add(h);
-                    }
-                }
-            }
+    private record Oven(IItemHandler inv, boolean blast, AbstractFurnaceBlockEntity entity) {}
+    private static final String OWNER = "maidmining_furnace_station";
+    private static final String STATION_ID = "maidmining_furnace_station_id";
+    private static final String INPUT = "maidmining_furnace_input";
+
+    private static List<Oven> findFurnaces(ServerLevel level, BlockPos station, int radius) {
+        List<Oven> list = new ArrayList<>();
+        for (int dx=-radius; dx<=radius; dx++) for (int dy=-2; dy<=2; dy++) for (int dz=-radius; dz<=radius; dz++) {
+            BlockPos pos = station.offset(dx,dy,dz);
+            if (!level.hasChunkAt(pos)) continue;
+            var state = level.getBlockState(pos);
+            boolean blast = state.is(net.minecraft.world.level.block.Blocks.BLAST_FURNACE);
+            if (!blast && !state.is(net.minecraft.world.level.block.Blocks.FURNACE)) continue;
+            var h = level.getCapability(Capabilities.ItemHandler.BLOCK, pos, null);
+            if (h != null && h.getSlots() >= 3 && level.getBlockEntity(pos) instanceof AbstractFurnaceBlockEntity furnace)
+                list.add(new Oven(h,blast,furnace));
         }
         return list;
     }
 
-    /** 做一轮烧制；返回这一轮干了多少件事 */
+    public record Result(int work, String waiting) {}
+
     public static int tick(ServerLevel level, EntityMaid maid, BlockPos station, int radius) {
-        List<IItemHandler> furnaces = findFurnaces(level, station, radius);
-        if (furnaces.isEmpty()) {
-            return 0;
-        }
-        IItemHandler bag = maid.getMaidInv();
+        return process(level, maid, station, radius).work();
+    }
+
+    public static Result process(ServerLevel level, EntityMaid maid, BlockPos station, int radius) {
+        List<Oven> furnaces = findFurnaces(level, station, radius);
+        if (furnaces.isEmpty()) return new Result(0, "");
+        var owner = level.getBlockEntity(station) instanceof com.gzx.maidmining.block.MiningStationBlockEntity be
+                ? be : null;
+        boolean active = false, noFuel = false, wrongFuel = false;
+        IItemHandler bag = maid.getAvailableBackpackInv();
         List<IItemHandler> chests = StationStorage.findContainers(level, station);
         int work = 0;
 
-        for (IItemHandler f : furnaces) {
-            // ① 取出成品
+        for (var oven : furnaces) {
+            var f = oven.inv();
+            ItemStack in = f.getStackInSlot(SLOT_IN);
             ItemStack out = f.getStackInSlot(SLOT_OUT);
+            // 不取出玩家已有的输入，也不接管非矿业配方。
+            var data = oven.entity().getPersistentData();
+            boolean ours = data.contains(OWNER) && data.getLong(OWNER) == station.asLong()
+                    && (owner == null || (data.hasUUID(STATION_ID)
+                        ? owner.stationId().equals(data.getUUID(STATION_ID)) : owner.acceptsLegacyBinding()));
+            var existingFuel = f.getStackInSlot(SLOT_FUEL);
+            if (!existingFuel.isEmpty() && !safeFuel(existingFuel)) {
+                if (ours && (!in.isEmpty() || !out.isEmpty())) wrongFuel = true;
+                continue;
+            }
+            if (!in.isEmpty() || !out.isEmpty()) {
+                if (!ours) continue;
+                if ((!in.isEmpty() && (!data.getString(INPUT).equals(itemId(in)) || !isSmeltable(level,in,oven.blast())))
+                        || (!out.isEmpty() && !SMELT_RESULT_OK.contains(out.getItem()))) {
+                    data.remove(OWNER);
+                    data.remove(STATION_ID);
+                    data.remove(INPUT);
+                    oven.entity().setChanged();
+                    continue;
+                }
+            }
             if (!out.isEmpty()) {
                 ItemStack taken = f.extractItem(SLOT_OUT, out.getCount(), false);
                 ItemStack rest = StationStorage.give(maid, taken);
@@ -85,106 +111,106 @@ public final class Smelting {
             }
 
             // ② 补燃料
-            boolean fuelLow = f.getStackInSlot(SLOT_FUEL).isEmpty()
-                    || f.getStackInSlot(SLOT_FUEL).getCount() < 8;
-            if (fuelLow) {
-                ItemStack fuel = takeSmeltable(level, bag, chests, true);
-                if (!fuel.isEmpty()) {
-                    ItemStack rest = f.insertItem(SLOT_FUEL, fuel, false);
-                    if (!rest.isEmpty()) {
-                        StationStorage.give(maid, rest);
+            if (in.isEmpty()) {
+                if (!transfer(level, station, bag, chests, f, SLOT_IN, false, oven.blast())) {
+                    if (ours) {
+                        data.remove(OWNER);
+                        data.remove(STATION_ID);
+                        data.remove(INPUT);
+                        oven.entity().setChanged();
                     }
-                    work++;
+                    continue;
                 }
+                data.putLong(OWNER, station.asLong());
+                if (owner != null) data.putUUID(STATION_ID, owner.stationId());
+                data.putString(INPUT, itemId(f.getStackInSlot(SLOT_IN)));
+                oven.entity().setChanged();
+                work++;
             }
+            if (f.getStackInSlot(SLOT_FUEL).getCount() < 8
+                    && transfer(level, station, bag, chests, f, SLOT_FUEL, true)) work++;
+            active = true;
+            if (f.getStackInSlot(SLOT_FUEL).isEmpty()
+                    && !oven.entity().getBlockState().getValue(net.minecraft.world.level.block.AbstractFurnaceBlock.LIT))
+                noFuel = true;
+        }
+        return new Result(work, wrongFuel ? "请更换炉内燃料" : noFuel ? "等待熔炉燃料" : active ? "熔炼中" : "");
+    }
 
-            // ③ 补输入
-            if (f.getStackInSlot(SLOT_IN).isEmpty()) {
-                ItemStack input = takeSmeltable(level, bag, chests, false);
-                if (!input.isEmpty()) {
-                    ItemStack rest = f.insertItem(SLOT_IN, input, false);
-                    if (!rest.isEmpty()) {
-                        StationStorage.give(maid, rest);
-                    }
-                    work++;
+    // 先模拟接收量。实际插入若有差额，按原槽、背包、箱子、站旁掉落的顺序返还。
+    static boolean transfer(ServerLevel level, BlockPos station, IItemHandler bag, List<IItemHandler> chests,
+                            IItemHandler furnace, int target, boolean fuel) {
+        return transfer(level,station,bag,chests,furnace,target,fuel,false);
+    }
+
+    private static boolean transfer(ServerLevel level, BlockPos station, IItemHandler bag, List<IItemHandler> chests,
+                                    IItemHandler furnace, int target, boolean fuel, boolean blast) {
+        List<IItemHandler> sources = new ArrayList<>();
+        sources.add(bag);
+        sources.addAll(chests);
+        for (var source : sources) {
+            for (int i = 0; i < source.getSlots(); i++) {
+                ItemStack trial = source.extractItem(i, 16, true);
+                if (trial.isEmpty() || !(fuel ? safeFuel(trial) : isSmeltable(level, trial, blast))) continue;
+                int amount = trial.getCount() - furnace.insertItem(target, trial.copy(), true).getCount();
+                if (amount <= 0) continue;
+                ItemStack taken = source.extractItem(i, amount, false);
+                if (taken.isEmpty()) continue;
+                int count = taken.getCount();
+                ItemStack rest = furnace.insertItem(target, taken, false);
+                boolean moved = rest.getCount() < count;
+                if (!rest.isEmpty()) rest = source.insertItem(i, rest, false);
+                for (var dest : sources) {
+                    if (rest.isEmpty()) break;
+                    for (int j = 0; j < dest.getSlots() && !rest.isEmpty(); j++) rest = dest.insertItem(j, rest, false);
                 }
+                if (!rest.isEmpty()) net.minecraft.world.level.block.Block.popResource(level, station.above(), rest);
+                return moved;
             }
         }
-        return work;
+        return false;
     }
 
     /**
-     * 从女仆背包（优先）或箱子里取一份「能烧的」东西。
+     * 允许烧的<strong>结果</strong>：只有矿物产物。
      *
-     * @param fuel true=找燃料；false=找可烧炼的原料
+     * <p>用白名单而不是黑名单 —— 黑名单永远漏：生肉、黏土球、海带这些
+     * "有烧制配方但跟挖矿无关"的东西会被塞进熔炉，白烧燃料。</p>
      */
-    private static ItemStack takeSmeltable(ServerLevel level, IItemHandler bag,
-                                          List<IItemHandler> chests, boolean fuel) {
-        ItemStack fromBag = search(level, bag, fuel);
-        if (!fromBag.isEmpty()) {
-            return fromBag;
-        }
-        for (IItemHandler c : chests) {
-            ItemStack s = search(level, c, fuel);
-            if (!s.isEmpty()) {
-                return s;
-            }
-        }
-        return ItemStack.EMPTY;
+    private static final java.util.Set<net.minecraft.world.item.Item> SMELT_RESULT_OK =
+            java.util.Set.of(
+                    net.minecraft.world.item.Items.IRON_INGOT,
+                    net.minecraft.world.item.Items.GOLD_INGOT,
+                    net.minecraft.world.item.Items.COPPER_INGOT,
+                    net.minecraft.world.item.Items.NETHERITE_SCRAP,
+                    net.minecraft.world.item.Items.DIAMOND,
+                    net.minecraft.world.item.Items.EMERALD,
+                    net.minecraft.world.item.Items.LAPIS_LAZULI,
+                    net.minecraft.world.item.Items.REDSTONE,
+                    net.minecraft.world.item.Items.COAL,
+                    net.minecraft.world.item.Items.QUARTZ,
+                    net.minecraft.world.item.Items.BRICK,
+                    net.minecraft.world.item.Items.GLASS,
+                    net.minecraft.world.item.Items.TERRACOTTA
+            );
+
+    private static String itemId(ItemStack stack) {
+        return net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
     }
 
-    private static ItemStack search(ServerLevel level, IItemHandler handler, boolean fuel) {
-        for (int slot = 0; slot < handler.getSlots(); slot++) {
-            ItemStack stack = handler.getStackInSlot(slot);
-            if (stack.isEmpty()) {
-                continue;
-            }
-            if (fuel) {
-                if (net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity.isFuel(stack)) {
-                    return handler.extractItem(slot, Math.min(stack.getCount(), 16), false);
-                }
-            } else if (isSmeltable(level, stack)) {
-                return handler.extractItem(slot, Math.min(stack.getCount(), 16), false);
-            }
-        }
-        return ItemStack.EMPTY;
+    private static boolean safeFuel(ItemStack stack) {
+        return (stack.is(net.minecraft.world.item.Items.COAL) || stack.is(net.minecraft.world.item.Items.CHARCOAL)
+                || stack.is(net.minecraft.world.item.Items.COAL_BLOCK)) && stack.getComponentsPatch().isEmpty()
+                && AbstractFurnaceBlockEntity.isFuel(stack);
     }
 
-    /** 这些"石头类"不要烧（烧出来只是平滑石头/石头，白费燃料） */
-    private static final java.util.Set<net.minecraft.world.item.Item> NO_SMELT = java.util.Set.of(
-            net.minecraft.world.item.Items.COBBLESTONE,
-            net.minecraft.world.item.Items.STONE,
-            net.minecraft.world.item.Items.GRANITE,
-            net.minecraft.world.item.Items.DIORITE,
-            net.minecraft.world.item.Items.ANDESITE,
-            net.minecraft.world.item.Items.DEEPSLATE,
-            net.minecraft.world.item.Items.COBBLED_DEEPSLATE,
-            net.minecraft.world.item.Items.TUFF,
-            net.minecraft.world.item.Items.CALCITE,
-            net.minecraft.world.item.Items.DRIPSTONE_BLOCK,
-            net.minecraft.world.item.Items.NETHERRACK,
-            net.minecraft.world.item.Items.BASALT,
-            net.minecraft.world.item.Items.SMOOTH_BASALT,
-            net.minecraft.world.item.Items.BLACKSTONE,
-            net.minecraft.world.item.Items.SANDSTONE,
-            net.minecraft.world.item.Items.RED_SANDSTONE,
-            net.minecraft.world.item.Items.SAND,
-            net.minecraft.world.item.Items.RED_SAND
-    );
-
-    private static boolean isSmeltable(ServerLevel level, ItemStack stack) {
-        if (NO_SMELT.contains(stack.getItem())) {
-            return false;   // 石头类、沙子不烧
-        }
-        if (stack.is(net.minecraft.tags.ItemTags.LOGS)) {
-            return false;   // 木头不烧成木炭
-        }
-        try {
-            return level.getRecipeManager()
-                    .getRecipeFor(RecipeType.SMELTING, new SingleRecipeInput(stack), level)
-                    .isPresent();
-        } catch (Throwable t) {
-            return false;
-        }
+    private static boolean isSmeltable(ServerLevel level, ItemStack stack, boolean blast) {
+        if (stack.isEmpty() || stack.isDamageableItem() || !stack.getComponentsPatch().isEmpty()) return false;
+        var input = new SingleRecipeInput(stack);
+        var manager = level.getRecipeManager();
+        var recipe = blast
+                ? manager.getRecipeFor(RecipeType.BLASTING, input, level).map(h -> h.value().getResultItem(level.registryAccess()))
+                : manager.getRecipeFor(RecipeType.SMELTING, input, level).map(h -> h.value().getResultItem(level.registryAccess()));
+        return recipe.isPresent() && SMELT_RESULT_OK.contains(recipe.get().getItem());
     }
 }

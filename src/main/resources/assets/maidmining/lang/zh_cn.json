@@ -7,5 +7,10 @@
   "itemGroup.maidmining": "女仆矿业",
   "block.maidmining.mining_station": "矿业工作站",
   "item.maidmining.mining_station": "矿业工作站",
-  "item.maidmining.mining_badge": "矿区工牌"
+  "item.maidmining.mining_badge": "矿区工牌",
+  "task.maidmining.auto_mining": "自主采矿",
+  "maidmining.task.auto_mining": "自主采矿",
+  "maidmining.task.auto_mining.desc": "不圈地：以工作站为中心自己找矿、挖隧道过去、没矿往下挖，背包满传送回站，卸完再传回原位。",
+  "block.maidmining.auto_mining_station": "自主采矿站",
+  "item.maidmining.auto_mining_station": "自主采矿站"
 }

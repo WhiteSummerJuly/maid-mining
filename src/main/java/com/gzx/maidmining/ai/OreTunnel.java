@@ -39,6 +39,9 @@ final class OreTunnel {
             }
         }
 
+        if (dy <= -2 && dx == 0 && dz == 0 && diggable(level, maid, from.below())) {
+            return MineBehavior.harvest(level, maid, from.below()) != 0;
+        }
         // ② 主要水平方向
         int sx = Integer.signum(dx);
         int sz = Integer.signum(dz);
@@ -59,24 +62,20 @@ final class OreTunnel {
             // 目标在下面：先挖脚下的
             if (dy <= -2) {
                 if (diggable(level, maid, below) && diggable(level, maid, ahead)) {
-                    MineBehavior.harvest(level, maid, below);
-                    return true;
+                    return MineBehavior.harvest(level, maid, below) != 0;
                 }
                 if (diggable(level, maid, ahead)) {
-                    MineBehavior.harvest(level, maid, ahead);
-                    return true;
+                    return MineBehavior.harvest(level, maid, ahead) != 0;
                 }
                 continue;
             }
 
             // 平层/向上：把身前两格（脚+头）挖通
             if (diggable(level, maid, ahead)) {
-                MineBehavior.harvest(level, maid, ahead);
-                return true;
+                return MineBehavior.harvest(level, maid, ahead) != 0;
             }
             if (diggable(level, maid, ahead.above())) {
-                MineBehavior.harvest(level, maid, ahead.above());   // 清出站人的高度
-                return true;
+                return MineBehavior.harvest(level, maid, ahead.above()) != 0;
             }
             // 身前一格是空的，但下方没地板 → 补一块走过去
             if (!diggable(level, maid, ahead) && !diggable(level, maid, below)
@@ -91,11 +90,6 @@ final class OreTunnel {
     }
 
     private static boolean diggable(ServerLevel level, EntityMaid maid, BlockPos pos) {
-        if (MineBehavior.isStairCell(maid, pos) || PlacedTracker.isOurs(pos)) {
-            return false;          // 台阶 / 自己放的方块，绝不挖
-        }
-        BlockState st = level.getBlockState(pos);
-        return !st.isAir() && !st.hasBlockEntity() && st.getFluidState().isEmpty()
-                && st.getDestroySpeed(level, pos) >= 0;
+        return MineBehavior.mayBreak(level, maid, pos);
     }
 }

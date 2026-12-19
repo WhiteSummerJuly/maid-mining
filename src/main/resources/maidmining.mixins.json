@@ -1,0 +1,10 @@
+{
+  "required": false,
+  "minVersion": "0.8",
+  "package": "com.gzx.maidmining.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "mixins": [
+    "SchedulePosMixin",
+    "TemporaryBlockMixin"
+  ]
+}

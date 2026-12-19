@@ -81,10 +81,16 @@ public class StationMenu extends AbstractContainerMenu {
     @Override
     public boolean clickMenuButton(Player player, int buttonId) {
         if (buttonId == 1) {
+            if (player.level().getBlockEntity(pos) instanceof com.gzx.maidmining.block.MiningStationBlockEntity be
+                    && be.isAutoStation()) {
+                player.displayClientMessage(net.minecraft.network.chat.Component.literal(
+                        "自主采矿站不需要区域（女仆自己找矿）"), true);
+                return false;
+            }
             return resend(player);
         }
-        if (buttonId == 2) {
-            return togglePause(player);
+        if (buttonId == 2 || buttonId == 3) {
+            return setPause(player, buttonId == 2);
         }
         if (buttonId != 0) {
             return false;
@@ -95,50 +101,49 @@ public class StationMenu extends AbstractContainerMenu {
         var list = serverLevel.getEntitiesOfClass(
                 com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid.class,
                 new net.minecraft.world.phys.AABB(pos).inflate(64.0D));
-        int moved = 0;
+        int moved = 0, failed = 0;
         for (var maid : list) {
-            maid.teleportTo(pos.getX() + 0.5D, pos.getY() + 1.0D, pos.getZ() + 0.5D);
-            maid.getNavigation().stop();
-            com.gzx.maidmining.ai.MineBehavior.suppressTeleport(maid, 60);
-            moved++;
+            // 只拉「属于这个站」的女仆，别把隔壁工作站的也叫回来
+            if (!com.gzx.maidmining.world.StationAssign.boundTo(maid, pos)) {
+                continue;
+            }
+            if (com.gzx.maidmining.ai.MineBehavior.recall(maid, pos)) moved++;
+            else failed++;
         }
+        if (moved > 0 && serverLevel.getBlockEntity(pos) instanceof MiningStationBlockEntity be && be.isAutoStation()) {
+            player.displayClientMessage(net.minecraft.network.chat.Component.literal(
+                    "已召回，自主采矿暂停。用本站御币右键女仆，或在工作站停工后复工"),false);
+        }
+        if (failed > 0) player.displayClientMessage(net.minecraft.network.chat.Component.literal(
+                failed + " 只女仆未召回，请清理站顶或附近的落脚空间"),false);
         MaidMining.debug("[debug] 工作站召回：{} 只女仆", moved);
         return true;
     }
 
-    /** 按钮 2：一键停工 / 复工 */
-    private boolean togglePause(Player player) {
+    /** 2 停工，3 复工。重复发包不会反向切换。 */
+    private boolean setPause(Player player, boolean paused) {
         if (!(player.level() instanceof net.minecraft.server.level.ServerLevel level)) {
             return false;
         }
         if (!(level.getBlockEntity(pos) instanceof MiningStationBlockEntity be)) {
             return false;
         }
-        // 如果站里是"没停工"但有女仆身上还挂着停工标记 → 优先处理成复工
-        boolean anyMaidPaused = false;
-        for (var maid : level.getEntitiesOfClass(
-                com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid.class,
-                new net.minecraft.world.phys.AABB(pos).inflate(256.0D))) {
-            if (wearsBadgeFor(maid, pos)
-                    && maid.getPersistentData().getBoolean("maidmining_paused")) {
-                anyMaidPaused = true;
-                break;
-            }
-        }
-        boolean paused = be.paused() ? false : !anyMaidPaused;
+        if (paused == be.paused()) return true;
         be.setPaused(paused);
         int n = 0;
         for (var maid : level.getEntitiesOfClass(
                 com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid.class,
                 new net.minecraft.world.phys.AABB(pos).inflate(256.0D))) {
-            if (!wearsBadgeFor(maid, pos)) {
+            if (!com.gzx.maidmining.world.StationAssign.boundTo(maid, pos)) {
                 continue;
             }
-            maid.getPersistentData().putBoolean("maidmining_paused", paused);
+            maid.getPersistentData().remove("maidmining_paused");
             if (paused) {
                 maid.getNavigation().stop();
+            } else {
+                com.gzx.maidmining.world.AutoReturn.resume(maid);
             }
-            com.gzx.maidmining.ai.MineBehavior.forceRefresh(maid);
+            // 暂停保留回站、扫尾与完工进度。
             n++;
         }
         MaidMining.debug("[debug] {}：{} 只女仆", paused ? "一键停工" : "一键复工", n);
@@ -163,11 +168,15 @@ public class StationMenu extends AbstractContainerMenu {
                     "工作站里的御币还没圈好区域"), false);
             return false;
         }
+        if (!com.gzx.maidmining.item.MiningGoheiItem.localArea(gohei,level)) {
+            player.displayClientMessage(net.minecraft.network.chat.Component.literal("区域维度不符或未记录，请重新圈地"),false);
+            return false;
+        }
         int n = 0;
         for (var maid : level.getEntitiesOfClass(
                 com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid.class,
                 new net.minecraft.world.phys.AABB(pos).inflate(256.0D))) {
-            if (wearsBadgeFor(maid, pos)) {
+            if (wearsBadgeFor(maid, pos) && com.gzx.maidmining.world.StationAssign.boundTo(maid, pos)) {
                 com.gzx.maidmining.world.StationAssign.assign(maid, pos, a, b);
                 n++;
             }

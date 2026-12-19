@@ -1,756 +1,798 @@
 package com.gzx.maidmining.ai;
 
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
-import com.gzx.maidmining.MaidMining;
+import com.gzx.maidmining.*;
 import com.gzx.maidmining.item.EntityMaidArea;
+import com.gzx.maidmining.world.AutoReturn;
+import com.gzx.maidmining.world.StationAssign;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.ai.behavior.Behavior;
-import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.schedule.Activity;
+import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.level.block.Block;
-import net.minecraft.world.level.block.Blocks;
-import net.minecraft.world.level.block.WallTorchBlock;
+import net.minecraft.world.level.block.*;
 import net.minecraft.world.level.block.state.BlockState;
+import java.util.*;
 
-import java.util.ArrayList;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Map;
-import java.util.Set;
-import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
-
-/**
- * 女仆采矿行为。
- *
- * <p>设计原则（吃过教训）：</p>
- * <ul>
- *   <li>{@code checkExtraStartConditions} <b>永远返回 true</b>：一旦返回 false，
- *       女仆大脑会把行为彻底丢掉，再也不会挂回来（开背包、坐下、别的行为抢占都会触发）。</li>
- *   <li>所有"干不干活"的判定放在 {@code tick} 里。</li>
- *   <li>进度按女仆 UUID 存静态表：大脑重建会新建行为实例，实例字段会丢。</li>
- *   <li>整片区域算一次可挖清单，之后只挑「不高过她、离她最近」的方块，她自然一路往下。</li>
- * </ul>
- */
+/** 服务端行为。大脑重建时继续原进度，只有任务、站、区域或设置改变才重新建单。 */
 public class MineBehavior extends Behavior<EntityMaid> {
-
-    private static final int BREAK_INTERVAL = 3;
-    private static final int TORCH_EVERY = 8;
-    /** 手臂长度（格²）：约 3 格 */
+    public static final int DEFAULT_DEPTH = 40, DEFAULT_UP = 0;
+    public static final String NBT_DEPTH = "maidmining_depth", NBT_UP = "maidmining_up";
     private static final double REACH_SQR = 9.5D;
-    /** 单个目标最多等多久（tick），超了就跳过 */
-    private static final int SKIP_TICKS = 80;
+    private static final int BREAK_INTERVAL = 3, TORCH_EVERY = 8;
+    private enum Mode { CLEAR, ORE, AUTO }
+    private enum Phase { MINE, RETURN_FULL, UNLOAD, RECALLED, WAIT_SITE, RETURN_DONE, SMELT, DONE }
 
-    public static final int DEFAULT_DEPTH = 40;
-    public static final int DEFAULT_UP = 0;
-    public static final String NBT_DEPTH = "maidmining_depth";
-    public static final String NBT_UP = "maidmining_up";
-
-    private static final Map<UUID, Progress> PROGRESS = new ConcurrentHashMap<>();
-
-    /**
-     * 是不是被停工了。
-     *
-     * <p><b>以工作站为准</b>：去读工作站方块实体上的 paused；
-     * 只有找不到工作站时，才退回女仆身上的老标记（兼容旧存档）。</p>
-     */
-    private static boolean isPaused(ServerLevel level, EntityMaid maid) {
-        int[] stn = maid.getPersistentData().getIntArray("maidmining_station");
-        if (stn.length == 3) {
-            BlockPos pos = new BlockPos(stn[0], stn[1], stn[2]);
-            if (level.getBlockEntity(pos) instanceof com.gzx.maidmining.block.MiningStationBlockEntity be) {
-                return be.paused();
+    private record Job(String dimension, BlockPos station, BlockPos min, BlockPos max, Mode mode,
+                       int bottom, int top, int tier) {
+        static Job read(ServerLevel level, EntityMaid maid) {
+            var tag = maid.getPersistentData();
+            Mode mode = MaidMining.isAutoTask(maid) ? Mode.AUTO :
+                    tag.getInt("maidmining_mode") == 1 ? Mode.ORE : Mode.CLEAR;
+            BlockPos[] area = mode == Mode.AUTO ? null : EntityMaidArea.bounds(maid);
+            if (mode != Mode.AUTO && area == null) return null;
+            int down = tag.contains(NBT_DEPTH) ? Math.clamp(tag.getInt(NBT_DEPTH), 1, 256) : DEFAULT_DEPTH;
+            int up = Math.clamp(tag.getInt(NBT_UP), 0, 128);
+            int bottom = level.getMinBuildHeight(), top = level.getMaxBuildHeight()-1;
+            if (mode == Mode.CLEAR) {
+                bottom = Math.max(bottom, area[1].getY() - down + 1);
+                top = Math.min(top, area[1].getY() + up);
             }
+            return new Job(StationAssign.dimension(level), StationAssign.station(maid),
+                    area == null ? null : area[0], area == null ? null : area[1], mode, bottom, top,
+                    tag.getInt("maidmining_ore_tier"));
         }
-        return maid.getPersistentData().getBoolean("maidmining_paused");
-    }
 
-    /** 日志用：停工状态要以工作站为准（读女仆身上旧标记会误导排查） */
-    private static boolean isPausedForLog(EntityMaid maid) {
-        if (maid.level() instanceof ServerLevel sl) {
-            return isPaused(sl, maid);
-        }
-        return maid.getPersistentData().getBoolean("maidmining_paused");
-    }
-
-    /** 为什么没在干活？每 15 秒打一次，方便排查 */
-    private static void whyIdle(EntityMaid maid, Progress p, String reason) {
-        if (p.heartbeat % 300 == 0) {
-            MaidMining.LOGGER.info("[诊断] 停手原因：{}（pos={} 剩={} 状态={} 完工={} 停工={}）",
-                    reason, maid.blockPosition(), p.remaining.size(), p.state, p.done,
-                    isPausedForLog(maid));
+        boolean contains(BlockPos pos) {
+            return pos.getY() >= bottom && pos.getY() <= top && (min == null ||
+                    (pos.getX() >= min.getX() && pos.getX() <= max.getX()
+                     && pos.getZ() >= min.getZ() && pos.getZ() <= max.getZ()));
         }
     }
 
-
-    /** 被认领的方块 → 认领者（女仆 UUID）+ 认领时刻。防止多只女仆挖同一格。 */
-    private static final Map<BlockPos, long[]> CLAIMS = new ConcurrentHashMap<>();
-
-    /** 还剩多少格没挖（给界面/饰品读状态用）；-1 = 还没开始 */
-    public static int remainingCount(EntityMaid maid) {
-        Progress p = PROGRESS.get(maid.getUUID());
-        if (p == null) {
-            return -1;
-        }
-        return p.remaining.size();
-    }
-
-    private static boolean claimedByOther(BlockPos pos, EntityMaid maid, long now) {
-        long[] c = CLAIMS.get(pos);
-        if (c == null) {
-            return false;
-        }
-        if (now - c[1] > 100L) {          // 5 秒没动过，作废
-            CLAIMS.remove(pos);
-            return false;
-        }
-        return c[0] != maid.getId();
-    }
-
-    private static void claim(BlockPos pos, EntityMaid maid, long now) {
-        CLAIMS.put(pos, new long[]{maid.getId(), now});
-    }
+    private static final Map<UUID, Progress> PROGRESS = new HashMap<>();
+    private record Cell(String dimension, BlockPos pos) {}
+    private record Claim(UUID owner, long expires) {}
+    private static final Map<Cell, Claim> CLAIMS = new HashMap<>();
 
     private static final class Progress {
-        String areaSig = "";
-        Set<BlockPos> remaining = new HashSet<>();
-        BlockPos target = null;
-        int waitTicks = 0;
-        int cooldown = 0;
-        int mined = 0;
-        int heartbeat = 0;
-        net.minecraft.core.BlockPos lastPos = null;
-        java.util.Set<BlockPos> stairCells = new java.util.HashSet<>();
-        /** 台阶的有序路径（从楼梯口到底部），用来一级一级喂给寻路 */
-        java.util.List<BlockPos> stairPath = new java.util.ArrayList<>();
-        /** 当前走到第几级 */
-        int stairIndex = -1;
-        /** 在同一个路点上耗了多久（走不到就交接） */
-        int stairWaitTicks = 0;
-        /** 台阶位置但原地是会掉落的方块 → 需要挖掉后用圆石补一块 */
-        final java.util.Set<BlockPos> stairFill = new java.util.HashSet<>();
-        int oreEmptyTicks = 0;
-        int returnTicks = 0;
-        /** 清理模式：当前该挖的那一层（缓存） */
-        int topLayer = Integer.MIN_VALUE;
-        boolean topLayerDirty = true;
-        /** 全部完成（挖完 + 烧完）后停工 */
-        boolean done = false;
-        /** 找矿模式：挖掉一块后要求立刻重扫 */
-        boolean oreRescan = false;
-        /** 找矿模式下没矿可挖时，自己溜达的目标点 */
-        BlockPos wanderPos = null;
-        int wanderTicks = 0;
-        /** 挖矿进度卡死检测 */
-        int lastMined = 0;
-        int idleTicks = 0;
-        /** 连续多少轮熔炉没事可做 */
-        int smeltIdle = 0;
-        /** 被跳过（走不到/挖不动）的目标 → 解禁时刻(tick) */
-        final Map<BlockPos, Long> skipUntil = new java.util.HashMap<>();
-        /** 连续几次塞不进背包（判定为满） */
-        int fullCount = 0;
-        /** 0=挖矿 1=回站 2=到站等待 */
-        int state = 0;
-        int stationWait = 0;
-        /** 站旁自动卸货的计时（和"在站里等"分开，免得互相干扰） */
-        int depositWait = 0;
-    }
+        Job job;
+        final BlockPos[] bounds;
+        Phase phase = Phase.MINE;
+        final Set<BlockPos> remaining = new LinkedHashSet<>();
+        final Set<BlockPos> deferred = new LinkedHashSet<>();
+        final Map<BlockPos, Long> skipUntil = new HashMap<>();
+        final Set<BlockPos> stairCells = new HashSet<>();
+        final LinkedHashSet<BlockPos> stairFill = new LinkedHashSet<>();
+        final List<BlockPos> stairPath = new ArrayList<>();
+        int stairIndex = -1, stairWaitTicks;
+        long cursor;
+        int layer, waitTicks, mined, heartbeat, idle, full, smeltIdle, stationWait, returnTicks;
+        long nextScan, nextAction, lastActive = Long.MIN_VALUE, nextMove;
+        BlockPos target, lastGoal, autoSpot, wander;
+        String lastReason = "";
+        double closest = Double.MAX_VALUE;
+        boolean held, scanned, needsTool, oreTarget;
+        ItemStack tool = ItemStack.EMPTY;
 
-    public MineBehavior() {
-        super(Map.of());
-    }
-
-    private static Progress progress(EntityMaid maid) {
-        return PROGRESS.computeIfAbsent(maid.getUUID(), k -> new Progress());
-    }
-
-    /** 玩家绑了新区域：清进度，下一 tick 重建清单 */
-    public static void forceRefresh(EntityMaid maid) {
-        Progress p = PROGRESS.get(maid.getUUID());
-        if (p != null) {
-            p.areaSig = "";
-            p.remaining.clear();
-            p.target = null;
+        Progress(Job job, EntityMaid maid) {
+            this.job = job;
+            bounds = job.min == null ? null : new BlockPos[]{job.min, job.max};
+            layer = job.top;
+            if (job.mode == Mode.AUTO && AutoReturn.expected(maid, job.station)) {
+                AutoReturn.requireReturn(maid);
+                autoSpot = AutoReturn.read(maid, job.station);
+                phase = AutoReturn.recalled(maid) ? Phase.RECALLED
+                        : autoSpot == null ? Phase.WAIT_SITE : Phase.RETURN_FULL;
+            }
+            if (job.mode == Mode.CLEAR) {
+                stairCells.addAll(stairKeepSet(maid, bounds, job.bottom, stairPath));
+            }
         }
-        MaidMining.debug("[debug] 已按新区域刷新");
     }
 
-    public static void resetFor(EntityMaid maid) {
-        // 保留进度：大脑重建不该让她从头再来
-    }
+    public MineBehavior() { super(Map.of()); }
+    @Override protected boolean checkExtraStartConditions(ServerLevel l, EntityMaid m) { return true; }
+    @Override protected boolean canStillUse(ServerLevel l, EntityMaid m, long time) { return true; }
 
-    /** 我们自己主动传送了她（召回/爬梯）时调用，让防传送守卫别把她拉回来 */
-    public static void suppressTeleport(EntityMaid maid, int ticks) {
-        // 目前没有"防传送守卫"在读它，保留空实现只为不破坏调用点
-        MaidMining.debug("[debug] 抑制传送 {} tick", ticks);
+    public static int remainingCount(EntityMaid maid) {
+        Progress p = PROGRESS.get(maid.getUUID());
+        return p == null ? -1 : p.remaining.size();
     }
-
-    /** 某只女仆没了 → 清掉她的进度和方块认领 */
-    public static void forgetMaid(java.util.UUID uuid, int entityId) {
+    public static String status(EntityMaid maid) {
+        Progress p = PROGRESS.get(maid.getUUID());
+        if (p == null) return "未开始";
+        return switch (p.phase) {
+            case RECALLED -> "已召回，等待复工";
+            case WAIT_SITE -> "返程点缺失，用御币重派";
+            case DONE -> "已完工";
+            case RETURN_FULL, RETURN_DONE -> "回站中";
+            case UNLOAD -> p.lastReason.isEmpty() ? "卸货中" : p.lastReason;
+            case SMELT -> p.lastReason.isEmpty() ? "熔炼中" : p.lastReason;
+            case MINE -> !p.lastReason.isEmpty() ? p.lastReason : switch (p.job.mode) {
+                case AUTO -> "自主采矿";
+                case ORE -> "找矿 " + p.remaining.size() + " 格";
+                case CLEAR -> "Y=" + p.layer + " 本层剩 " + p.remaining.size() + " 格";
+            };
+        };
+    }
+    public static void clearAll() { PROGRESS.clear(); CLAIMS.clear(); PlacedTracker.clear(); }
+    public static void forgetMaid(UUID uuid, int entityId) {
         PROGRESS.remove(uuid);
-        CLAIMS.entrySet().removeIf(e -> e.getValue()[0] == entityId);
+        CLAIMS.values().removeIf(c -> c.owner.equals(uuid));
+    }
+    /** 仅清理计划和寻路。返程记录由实际换站、换任务或成功落地清理。 */
+    public static void forceRefresh(EntityMaid maid) {
+        forgetMaid(maid.getUUID(), maid.getId());
+        maid.getNavigation().stop();
+        maid.getPersistentData().remove("maidmining_done_reset");
     }
 
-    public static void clearAll() {
-        PROGRESS.clear();
-        CLAIMS.clear();
+    public static boolean recall(EntityMaid maid, BlockPos station) {
+        if (!(maid.level() instanceof ServerLevel level) || !StationAssign.boundTo(maid, station)
+                || !(level.getBlockEntity(station) instanceof com.gzx.maidmining.block.MiningStationBlockEntity be))
+            return false;
+        // 落点确认前不改任务、工牌和返程记录。
+        BlockPos landing = findLanding(level, maid, station, null, true);
+        if (landing == null) return false;
+        boolean pending = StationAssign.hasPendingBadge(maid);
+        boolean direct = !pending && maid.getPersistentData().getBoolean(EntityMaidArea.DIRECT);
+        if (be.isAutoStation() && !direct) {
+            // 在原地兑现新工牌，避免首次工牌轮询把召回等待当成新任务清除。
+            if (pending || StationAssign.station(maid) == null || !MaidMining.isAutoTask(maid))
+                StationAssign.assignAuto(maid, station);
+            AutoReturn.recall(maid, station);
+            forceRefresh(maid);
+        } else if (!be.isAutoStation() && (pending || StationAssign.station(maid) == null)) {
+            // 从自主站切到普通站时也要先停下原任务，再把女仆移到新站。
+            StationAssign.bind(maid, station);
+            if (pending) maid.getPersistentData().remove(EntityMaidArea.DIRECT);
+        }
+        return land(maid, landing);
     }
 
-    // ------------------------------------------------------------------
-
-    @Override
-    protected boolean checkExtraStartConditions(ServerLevel level, EntityMaid maid) {
-        return true;
+    private static boolean claimed(Progress p, BlockPos pos, EntityMaid maid, long now) {
+        Claim claim = CLAIMS.get(new Cell(p.job.dimension, pos));
+        return claim != null && claim.expires > now && !claim.owner.equals(maid.getUUID());
+    }
+    private static void release(Progress p, EntityMaid maid) {
+        if (p.target != null) {
+            CLAIMS.computeIfPresent(new Cell(p.job.dimension, p.target),
+                    (k,v) -> v.owner.equals(maid.getUUID()) ? null : v);
+        }
+        p.target = null;
+        p.oreTarget = false;
+        p.waitTicks = 0;
+        p.closest = Double.MAX_VALUE;
+        p.lastGoal = null;
+    }
+    private static void idle(EntityMaid maid, Progress p, String reason) {
+        if (!reason.equals(p.lastReason) || p.heartbeat % 300 == 0) {
+            MaidMining.debug("[诊断] {} {} pos={} phase={} 剩={} 半径={}", maid.getUUID(), reason,
+                    maid.blockPosition(), p.phase, p.remaining.size(), maid.getRestrictRadius());
+        }
+        p.lastReason = reason;
     }
 
-    @Override
-    protected boolean canStillUse(ServerLevel level, EntityMaid maid, long gameTime) {
-        return true;
+    /** TLM 每 40 tick 在同一次调用中先重算范围再检查越界。仅在采矿工作时段覆盖。 */
+    public static void restoreWorkRange(EntityMaid maid) {
+        if (!(maid.level() instanceof ServerLevel level)) return;
+        Progress p = PROGRESS.get(maid.getUUID());
+        if (p == null || p.job.station == null || p.phase == Phase.DONE
+                || p.lastActive < level.getGameTime() - 40 || !MaidMining.isMiningTask(maid)
+                || !maid.isHomeModeEnable() || maid.getScheduleDetail() != Activity.WORK
+                || !StationAssign.local(maid) || StationAssign.paused(maid)) return;
+        applyRange(maid, p.job);
     }
-
-    @Override
-    protected void start(ServerLevel level, EntityMaid maid, long gameTime) {
-        // 需要走动，不锁寻路
+    private static void applyRange(EntityMaid maid, Job job) {
+        BlockPos station = job.station;
+        int radius = 256;
+        if (job.min != null) {
+            double x = Math.max(Math.abs(station.getX()-job.min.getX()), Math.abs(station.getX()-job.max.getX()));
+            double z = Math.max(Math.abs(station.getZ()-job.min.getZ()), Math.abs(station.getZ()-job.max.getZ()));
+            double y = Math.max(Math.abs(station.getY()-job.bottom), Math.abs(station.getY()-job.top));
+            radius = Math.max(radius, (int)Math.ceil(Math.sqrt(x*x+y*y+z*z)) + 8);
+        }
+        if (!station.equals(maid.getRestrictCenter()) || maid.getRestrictRadius() < radius) {
+            maid.restrictTo(station, radius);
+        }
     }
 
     @Override
     protected void tick(ServerLevel level, EntityMaid maid, long gameTime) {
-        Progress p = progress(maid);
-        p.heartbeat++;
-
-        // ===== 最优先：让车万女仆的「日程位置」跟着她走 =====
-        // 必须放在所有 return 之前（停工、没区域、没镐……都要更新），
-        // 否则 TML 每 40 tick 会判定"离家太远"，把她传送回旧工作区。
-        if (p.heartbeat % 40 == 0) {
-            int[] st = maid.getPersistentData().getIntArray("maidmining_station");
-            if (st.length == 3) {
-                // 家 = 工作站（不是她脚下！）
-                // 之前把她脚下设成"家"，车万女仆会认为她"已经在家"，
-                // 任何往外走都被"待在家里"的逻辑拽住 → 走不到远处的矿区和回不了站。
-                BlockPos station = new BlockPos(st[0], st[1], st[2]);
-                var sp = maid.getSchedulePos();
-                if (sp != null) {
-                    if (!station.equals(sp.getWorkPos())) {
-                        sp.setWorkPos(station);
-                    }
-                    if (!station.equals(sp.getIdlePos())) {
-                        sp.setIdlePos(station);
-                    }
-                    if (!station.equals(sp.getSleepPos())) {
-                        sp.setSleepPos(station);
-                    }
-                    if (!sp.isConfigured()) {
-                        sp.setConfigured(true);
-                    }
-                }
-                // 范围每 2 秒重新声明一次，免得被 TML 用默认 12 格覆盖
-                maid.restrictTo(station, 256);
+        long now = level.getGameTime();
+        if (!MaidMining.isMiningTask(maid)) return;
+        if (StationAssign.paused(maid)) {
+            Progress stopped = PROGRESS.get(maid.getUUID());
+            if (stopped != null) {
+                release(stopped, maid);
+                stopped.lastActive = Long.MIN_VALUE;
             }
-            if (!maid.isHomeModeEnable()) {
-                maid.setHomeModeEnable(true);
-            }
-        }
-
-        // 进度卡死计数（任何分支 return 都不漏）
-        if (p.mined != p.lastMined) {
-            p.lastMined = p.mined;
-            p.idleTicks = 0;
-        } else {
-            p.idleTicks++;
-        }
-
-        // 重新发放了工作区 → 清掉完工/烧矿状态
-        if (maid.getPersistentData().getBoolean("maidmining_done_reset")) {
-            maid.getPersistentData().remove("maidmining_done_reset");
-            p.done = false;
-            p.smeltIdle = 0;
-            p.state = 0;
-            p.target = null;
-            p.waitTicks = 0;
-            MaidMining.LOGGER.info("[任务] 收到新任务：清掉烧矿/完工状态，重新开工");
-        }
-
-        // 停工（以工作站为准）
-        if (isPaused(level, maid)) {
             maid.getNavigation().stop();
-            p.target = null;
-            whyIdle(maid, p, "被「一键停工」停着");
             return;
         }
-
-        // 已完工
-        if (p.done) {
-            maid.getNavigation().stop();
-            whyIdle(maid, p, "区域已挖完（停工状态）");
+        Job job = Job.read(level, maid);
+        UUID id = maid.getUUID();
+        Progress p = PROGRESS.get(id);
+        if (job == null) {
+            if (p != null) forceRefresh(maid);
             return;
         }
-
-
-        // 坐着不干活 → 站起来
-        if (maid.isMaidInSittingPose()) {
-            maid.setInSittingPose(false);
-        }
-
-        // 灭火 + 补氧
-        if (maid.tickCount % 20 == 0) {
-            if (maid.isOnFire()) {
-                maid.clearFire();
-            }
-            if (maid.getAirSupply() < maid.getMaxAirSupply()) {
-                maid.setAirSupply(maid.getMaxAirSupply());
-            }
-        }
-
-        // 必须拿镐
-        if (!com.gzx.maidmining.MiningTask.hasPickaxe(maid)) {
-            whyIdle(maid, p, "主手没拿镐子");
-            return;
-        }
-
-        BlockPos[] bnd = EntityMaidArea.bounds(maid);
-        if (bnd == null) {
-            p.areaSig = "";
+        // 同一自主站调整矿种时只撤销旧目标，保留卸货计时、回程点和等待状态。
+        if (p != null && job.mode == Mode.AUTO && p.job.mode == Mode.AUTO
+                && p.job.dimension.equals(job.dimension) && Objects.equals(p.job.station, job.station)
+                && p.job.tier != job.tier) {
+            release(p, maid);
             p.remaining.clear();
-            p.target = null;
-            whyIdle(maid, p, "没有分配区域");
-            return;
+            p.skipUntil.clear();
+            p.nextScan = 0;
+            p.job = job;
+            if (p.phase == Phase.MINE) maid.getNavigation().stop();
         }
-
-        // ===== 站在工作站旁边 → 自动卸货 / 补给（放最前面，挖完了也要能存）=====
-        {
-            int[] stn0 = maid.getPersistentData().getIntArray("maidmining_station");
-            if (stn0.length == 3) {
-                BlockPos stnPos = new BlockPos(stn0[0], stn0[1], stn0[2]);
-                if (maid.blockPosition().distSqr(stnPos) <= 16.0D) {
-                    if (p.depositWait++ >= 40) {
-                        p.depositWait = 0;
-                        int moved = com.gzx.maidmining.StationStorage.deposit(level, maid, stnPos);
-                        int fed = com.gzx.maidmining.StationStorage.feed(level, maid, stnPos, 32, 64);
-                        if (moved > 0 || fed > 0) {
-                            MaidMining.LOGGER.info("[卸货] 在站旁：搬走 {} 堆，补给食物 {} 个", moved, fed);
-                        }
-                    }
-                } else {
-                    p.depositWait = 0;
-                }
-            }
+        if (p == null || !p.job.equals(job)
+                || (job.mode == Mode.AUTO && p.phase == Phase.MINE && AutoReturn.pending(maid))) {
+            if (p != null) forceRefresh(maid);
+            p = new Progress(job, maid);
+            PROGRESS.put(id, p);
         }
-
-        // ===== 找矿模式：定期扫矿 =====
-        boolean oreMode = maid.getPersistentData().getInt("maidmining_mode") == 1;
-
-        // 找矿模式：不在区域里就先走进去（否则只扫脚边，永远扫不到区域里的矿）
-        if (oreMode && !insideArea(maid.blockPosition(), bnd)) {
-            BlockPos center = new BlockPos(
-                    (Math.min(bnd[0].getX(), bnd[1].getX())
-                            + Math.max(bnd[0].getX(), bnd[1].getX())) / 2,
-                    maid.blockPosition().getY(),
-                    (Math.min(bnd[0].getZ(), bnd[1].getZ())
-                            + Math.max(bnd[0].getZ(), bnd[1].getZ())) / 2);
-            // 每 10 tick 才下一次指令：每 tick 重置寻路会让她在原地抖
-            if (p.heartbeat % 10 == 0 || maid.getNavigation().isDone()) {
-                maid.getNavigation().moveTo(center.getX() + 0.5D, center.getY() + 1.0D,
-                        center.getZ() + 0.5D, 0.6D);
-            }
-            p.waitTicks++;
-            if (BridgeUp.step(level, maid, center)) {
+        p.heartbeat++;
+        if (p.phase == Phase.DONE) return; // 等待重新派活
+        if (p.heartbeat % 200 == 1) {
+            CLAIMS.values().removeIf(c -> c.expires <= now);
+            p.skipUntil.values().removeIf(expiry -> expiry <= now);
+        }
+        p.lastActive = now;
+        if (job.station != null && p.heartbeat % 40 == 1) {
+            if (!maid.isHomeModeEnable()) maid.setHomeModeEnable(true);
+            var schedule = maid.getSchedulePos();
+            if (schedule != null && !job.station.equals(schedule.getWorkPos())) schedule.setWorkPos(job.station);
+            applyRange(maid, job);
+        }
+        if (job.mode == Mode.AUTO) {
+            if (p.phase == Phase.WAIT_SITE || p.phase == Phase.RECALLED) {
+                maid.getNavigation().stop();
                 return;
             }
-            whyIdle(maid, p, "不在工作区里 → 走过去");
-            return;
-        }
-
-        if (oreMode) {
-            boolean needScan = p.remaining.size() < 4
-                    ? maid.tickCount % 20 == 0
-                    : maid.tickCount % 100 == 0;
-            if (needScan || p.remaining.isEmpty() || p.oreRescan) {
-                p.oreRescan = false;
-                // 只清空气；开路方块不是矿，但它是我们自己加的，不能清
-                p.remaining.removeIf(pos -> level.getBlockState(pos).isAir());
-                BlockPos[] padded = new BlockPos[]{
-                        bnd[0].offset(-8, 0, -8), bnd[1].offset(8, 0, 8)};
-                int tier = maid.getPersistentData().getInt("maidmining_ore_tier");
-                int direct = 0, needOpen = 0;
-                BlockPos scanCenter = insideArea(maid.blockPosition(), bnd)
-                        ? maid.blockPosition()
-                        : new BlockPos((Math.min(bnd[0].getX(), bnd[1].getX())
-                                + Math.max(bnd[0].getX(), bnd[1].getX())) / 2,
-                                maid.blockPosition().getY(),
-                                (Math.min(bnd[0].getZ(), bnd[1].getZ())
-                                        + Math.max(bnd[0].getZ(), bnd[1].getZ())) / 2);
-                for (BlockPos pos : OreHunter.scan(level, scanCenter, 32, padded, tier)) {
-                    if (standPos(level, pos, maid.blockPosition()) != null) {
-                        p.remaining.add(pos);
-                        direct++;
-                    } else {
-                        BlockPos open = approachBlock(level, maid, pos, p.remaining);
-                        if (open != null) {
-                            p.remaining.add(open);
-                            needOpen++;
-                        }
-                    }
-                }
-                MaidMining.LOGGER.info("[找矿] 可直达 {} 处 / 需开路 {} 处 / 待挖共 {} 格",
-                        direct, needOpen, p.remaining.size());
-            }
-            String oreSig = "ore|" + bnd[0] + "|" + bnd[1];
-            if (!oreSig.equals(p.areaSig)) {
-                p.remaining.clear();               // 换了区域 → 旧矿单作废
-                p.topLayerDirty = true;
-            }
-            p.areaSig = oreSig;
-        } else {
-            int[] gi = groupIndex(level, maid, bnd);
-            String sig = bnd[0] + "|" + bnd[1] + "|" + gi[0] + "/" + gi[1];
-            if (!sig.equals(p.areaSig)) {
-                buildList(level, maid, p, bnd, sig, gi[0], gi[1]);
-                p.done = false;
-                p.smeltIdle = 0;
-                p.state = 0;
+            if (p.phase == Phase.MINE && !AutoReturn.near(maid.blockPosition(), job.station)) {
+                AutoReturn.leaveStation(maid);
             }
         }
-
-        // 每 10 秒清一次"已经是空气"的待挖条目（别的女仆挖掉的）
-        if (!oreMode && !p.remaining.isEmpty() && maid.tickCount % 200 == 0) {
-            int b4 = p.remaining.size();
-            p.remaining.removeIf(pos -> level.getBlockState(pos).isAir());
-            if (p.remaining.size() != b4) {
-                p.topLayerDirty = true;
-                MaidMining.debug("[debug] 清掉 {} 个已被挖掉的空格", b4 - p.remaining.size());
-            }
-        }
-
-        // ===== 捡地上的掉落物 =====
-        if (maid.tickCount % 20 == 0) {
-            if (CollectItems.step(level, maid)) {
+        if (p.phase == Phase.MINE && StationStorage.bagFull(maid)) {
+            if (job.station == null) {
+                release(p, maid);
+                maid.getNavigation().stop();
+                idle(maid, p, "背包已满，请腾空或绑定工作站");
                 return;
             }
-        }
-
-        // ===== 回站 / 卸货 / 烧矿 状态机 =====
-        if (p.state > 0) {
-            int[] st = maid.getPersistentData().getIntArray("maidmining_station");
-            if (st.length != 3) {
-                p.state = 0;
-            } else {
-                BlockPos station = new BlockPos(st[0], st[1], st[2]);
-                if (p.state == 1) {
-                    p.returnTicks++;
-                    if (p.returnTicks > 1200) {          // 一分钟回不去 → 传送
-                        p.returnTicks = 0;
-                        p.state = 0;
-                        p.fullCount = 0;
-                        maid.teleportTo(station.getX() + 0.5D, station.getY() + 1.0D, station.getZ() + 0.5D);
-                        MaidMining.LOGGER.info("[回站] 一分钟回不去 → 强制传送到工作站");
-                        return;
-                    }
-                    if (maid.blockPosition().distSqr(station) <= 9.0D) {
-                        p.returnTicks = 0;
-                        p.state = 2;
-                        p.stationWait = 0;
-                        maid.getNavigation().stop();
-                    } else {
-                        p.waitTicks++;
-                        if (p.heartbeat % 40 == 0) {
-                            BlockPos wp = (p.stairIndex >= 0 && p.stairIndex < p.stairPath.size())
-                                    ? p.stairPath.get(p.stairIndex) : null;
-                            MaidMining.LOGGER.info("[回站] 位置={} 站={} 距站={} 台阶索引={}/{} 路点={} 路点距={} 寻路={}",
-                                    maid.blockPosition(), station,
-                                    String.format("%.1f", Math.sqrt(maid.blockPosition().distSqr(station))),
-                                    p.stairIndex, p.stairPath.size(), wp,
-                                    wp == null ? "-"
-                                            : String.format("%.1f", Math.sqrt(wp.distSqr(maid.blockPosition()))),
-                                    maid.getNavigation().isInProgress());
-                        }
-                        if (stairNavigate(level, maid, p, station)) {
-                            return;
-                        }
-                        // 台阶不管了 → 交给原版寻路（同一时刻只有一条指令生效）
-                        if (p.heartbeat % 10 == 0 || maid.getNavigation().isDone()) {
-                            maid.getNavigation().moveTo(station.getX() + 0.5, station.getY(),
-                                    station.getZ() + 0.5, 0.7D);
-                        }
-                        if (BridgeUp.step(level, maid, station)) {
-                            return;
-                        }
-                        if (p.waitTicks > 600) {
-                            p.state = 0;
-                            p.waitTicks = 0;
-                            MaidMining.LOGGER.info("[回站] 到不了工作站，放弃往返");
-                        }
-                        return;
-                    }
-                }
-                if (p.state == 2) {
-                    p.stationWait++;
-                    if (p.stationWait == 1) {
-                        int moved = com.gzx.maidmining.StationStorage.deposit(level, maid, station);
-                        int fed = com.gzx.maidmining.StationStorage.feed(level, maid, station, 32, 64);
-                        MaidMining.LOGGER.info("[到站] 存进箱子 {} 堆，补给食物 {} 个", moved, fed);
-                    }
-                    if (p.stationWait > 40) {
-                        int cleaned = PlacedTracker.cleanup(level, maid.getUUID());
-                        if (cleaned > 0) {
-                            MaidMining.LOGGER.info("[清理] 收掉自己放的 {} 块临时方块", cleaned);
-                        }
-                        p.state = 0;
-                        p.waitTicks = 0;
-                        p.fullCount = 0;
-                    }
-                    return;
-                }
-            }
-        }
-
-        // ===== 休息间隔 =====
-        if (p.cooldown > 0) {
-            p.cooldown--;
+            beginReturn(level, maid, p, true);
             return;
         }
-
-        // ===== 找矿模式：没扫到矿 → 在区域里找（别立刻当成"挖完了"）=====
-        if (oreMode && p.remaining.isEmpty()) {
-            p.oreEmptyTicks++;
-            if (p.oreEmptyTicks < 600) {              // 30 秒内继续找
-                p.wanderTicks++;
-                if (p.wanderPos == null || p.wanderTicks > 60
-                        || maid.blockPosition().distSqr(p.wanderPos) < 9.0D) {
-                    p.wanderTicks = 0;
-                    p.wanderPos = randomSpotIn(bnd);
-                }
-                if (p.wanderPos != null
-                        && (p.heartbeat % 10 == 0 || maid.getNavigation().isDone())) {
-                    maid.getNavigation().moveTo(p.wanderPos.getX() + 0.5D,
-                            p.wanderPos.getY() + 1.0D, p.wanderPos.getZ() + 0.5D, 0.55D);
-                }
-                whyIdle(maid, p, "附近没扫到矿 → 在区域里找");
-                return;
-            }
-        } else {
-            p.oreEmptyTicks = 0;
-        }
-
-        // ===== 区域挖完 → 回站烧矿 → 完工 =====
-        if (p.remaining.isEmpty()) {
-            p.target = null;
-            int[] stn0 = maid.getPersistentData().getIntArray("maidmining_station");
-            if (stn0.length == 3) {
-                BlockPos station = new BlockPos(stn0[0], stn0[1], stn0[2]);
-                if (maid.blockPosition().distSqr(station) > 16.0D) {
-                    p.waitTicks++;
-                    if (stairNavigate(level, maid, p, station)) {
-                        return;
-                    }
-                    if (p.heartbeat % 10 == 0 || maid.getNavigation().isDone()) {
-                        maid.getNavigation().moveTo(station.getX() + 0.5, station.getY(),
-                                station.getZ() + 0.5, 0.6D);
-                    }
-                    if (BridgeUp.step(level, maid, station)) {
-                        return;
-                    }
-                } else if (p.heartbeat % 40 == 0) {
-                    int work = com.gzx.maidmining.Smelting.tick(level, maid, station, 4);
-                    if (work > 0) {
-                        p.smeltIdle = 0;
-                    } else if (++p.smeltIdle >= 8) {
-                        p.done = true;
-                        p.smeltIdle = 0;
-                        maid.getNavigation().stop();
-                        MaidMining.LOGGER.info("[完工] 区域挖空、熔炼结束，停工");
-                    }
-                }
-            } else {
-                p.done = true;
-            }
+        if (p.phase != Phase.MINE) {
+            handleStation(level, maid, p, now);
             return;
         }
-
-        // 顺手把缺的台阶补上（原位置是沙砾时）
-        if (maid.tickCount % 10 == 0 && fillStairStep(level, maid, p)) {
-            p.cooldown = 2;
+        if (!MiningTask.hasPickaxe(maid)) {
+            idle(maid, p, "主手缺镐");
             return;
         }
-
-        // ===== 挑目标 =====
-        BlockPos from = maid.blockPosition();
-        if (p.target == null || !p.remaining.contains(p.target)) {
-            p.target = pickTarget(from, p, maid);
-            if (p.target == null) {
-                // 附近没得挖 → 走向区域中心（别站着不动）
-                p.wanderTicks++;
-                if (p.wanderPos == null || p.wanderTicks > 100
-                        || maid.blockPosition().distSqr(p.wanderPos) < 4.0D) {
-                    p.wanderTicks = 0;
-                    p.wanderPos = randomSpotIn(bnd);
-                    if (p.wanderPos != null) {
-                        maid.getNavigation().moveTo(p.wanderPos.getX() + 0.5D, p.wanderPos.getY(),
-                                p.wanderPos.getZ() + 0.5D, 0.6D);
-                    }
-                }
-                whyIdle(maid, p, "附近没有可挖方块");
-                return;
-            }
-            p.waitTicks = 0;
-        }
-
-        BlockPos best = p.target;
-        double dist = best.distSqr(from);
-
-        // 站到侧面再挖（脚下有平台）；没有平台就自己搭一块
-        BlockPos stand = standPos(level, best, from);
-        boolean atStand = stand == null || stand.distSqr(from) <= 6.25D || dist <= 4.0D;
-        if (!atStand) {
-            if (p.waitTicks % 10 == 0) {
-                maid.getNavigation().moveTo(stand.getX() + 0.5D, stand.getY(), stand.getZ() + 0.5D, 0.7D);
-            }
-            p.waitTicks++;
-            // 找矿模式：站位走不过去 → 直接朝矿挖隧道
-            if (oreMode && p.waitTicks > 20 && p.waitTicks % 5 == 0) {
-                if (OreTunnel.step(level, maid, best)) {
-                    p.cooldown = 4;
-                    p.waitTicks = 0;
-                    return;
-                }
-            }
-            if (p.waitTicks > SKIP_TICKS) {
-                p.remaining.remove(best);
-                p.skipUntil.put(best, System.currentTimeMillis() / 50L + 1200L);
-                p.target = null;
-                p.waitTicks = 0;
-                return;
-            }
-            return;
-        }
-
-        if (dist <= REACH_SQR) {
-            // 先确认那格还是方块（可能已被别的女仆挖掉），再动手
-            BlockState before = level.getBlockState(best);
-            if (before.isAir() || !isMineable(before)) {
-                p.remaining.remove(best);
-                p.topLayerDirty = true;
-                p.target = null;
-                return;                                  // 别对着空气挥镐
-            }
-
-            p.cooldown = BREAK_INTERVAL;
-            p.remaining.remove(best);
-            p.topLayerDirty = true;
-            p.target = null;
-            if (dist <= 4.0D) {
+        if (!ItemStack.isSameItemSameComponents(p.tool, maid.getMainHandItem())) {
+            if (!p.tool.isEmpty()) {
+                release(p,maid);
+                p.remaining.clear();
+                p.skipUntil.clear();
+                p.nextScan = p.nextAction = p.cursor = 0;
+                p.scanned = p.needsTool = false;
+                p.layer = job.top;
                 maid.getNavigation().stop();
             }
-            maid.swing(InteractionHand.MAIN_HAND);
-            int result = mineOne(level, maid, best);
-            if (result == 2) {
-                p.fullCount++;
-                if (p.fullCount >= 5) {
-                    p.state = 1;
-                    p.fullCount = 0;
-                    MaidMining.LOGGER.info("[背包] 塞不进去了 → 回工作站");
-                }
-            } else if (result == 1) {
-                p.fullCount = 0;
-            }
-            if (result != 0) {
-                sealFluids(level, maid, best);
-                if (oreMode && OreHunter.isOre(before)) {
-                    OreHunter.expandVein(level, best, p.remaining, 64);
-                    p.oreRescan = true;
-                }
-                p.mined++;
-                if (p.mined % TORCH_EVERY == 0) {
-                    placeWallTorch(level, best, p.remaining, bnd);
-                }
-            }
+            p.tool = maid.getMainHandItem().copy();
+        }
+        if (maid.isMaidInSittingPose()) maid.setInSittingPose(false);
+        if (maid.tickCount % 20 == 0) {
+            if (maid.isOnFire()) maid.clearFire();
+            maid.setAirSupply(maid.getMaxAirSupply());
+        }
+        BlockPos here = maid.blockPosition();
+        if (AutoReturn.near(here, job.station) && p.heartbeat % 40 == 0) {
+            unload(level, maid, job.station);
+        }
+        if (job.mode == Mode.ORE && !inFootprint(here, p.bounds)) {
+            BlockPos center = new BlockPos((job.min.getX()+job.max.getX())/2, here.getY(),
+                    (job.min.getZ()+job.max.getZ())/2);
+            walk(maid, p, center, now, "进区");
             return;
         }
+        // 等扫尾复扫时，仍应补上刚挖掉的最后一级台阶。
+        if (job.mode == Mode.CLEAR && p.heartbeat % 10 == 0 && fillStairStep(level, maid, p)) {
+            p.nextAction = Math.max(p.nextAction, now + 3);
+            return;
+        }
+        if (now < p.nextAction) return;
+        // 拾取不会中断已有的采矿路径或回站状态。
+        if (p.target == null && maid.getNavigation().isDone() && p.heartbeat % 20 == 0
+                && !StationStorage.bagNearlyFull(maid) && CollectItems.step(level, maid)) return;
 
-        // 找矿模式够不到 → 朝矿挖隧道（矿埋在石头里，寻路是走不过去的）
-        if (oreMode) {
-            p.waitTicks++;
-            if (p.waitTicks % 5 == 0 && OreTunnel.step(level, maid, best)) {
-                p.cooldown = 4;
+        if (p.target != null && p.oreTarget && level.hasChunkAt(p.target)) {
+            var current = level.getBlockState(p.target);
+            if (!OreHunter.isOre(current) || !OreHunter.passTier(current,job.tier)) {
+                p.remaining.remove(p.target);
+                p.skipUntil.put(p.target, now+200);
+                release(p,maid);
+                maid.getNavigation().stop();
                 return;
             }
-            if (p.waitTicks > SKIP_TICKS * 3) {
-                p.skipUntil.put(best, System.currentTimeMillis() / 50L + 1200L);
-                p.remaining.remove(best);
-                p.target = null;
-                p.waitTicks = 0;
-            }
-            return;
         }
+        if (p.target != null && (!mayBreak(level, maid, p.target) || claimed(p,p.target,maid,now))) {
+            p.remaining.remove(p.target);
+            release(p, maid);
+        }
+        if (p.target == null) {
+            if (job.mode == Mode.CLEAR) {
+                if (!prepareLayer(level, maid, p)) return;
+            } else if (now >= p.nextScan) {
+                scan(level, maid, p, now);
+            }
+            BlockPos best = pick(level, maid, p, now);
+            if (best == null && job.mode == Mode.AUTO && !p.held) {
+                best = probe(level, maid, p, now);
+            }
+            if (best == null) {
+                noTarget(level, maid, p, now);
+                return;
+            }
+            p.target = best;
+            p.oreTarget = job.mode != Mode.CLEAR && OreHunter.isOre(level.getBlockState(best));
+            p.lastReason = "";
+            p.idle = 0;
+            p.wander = null;
+        }
+        CLAIMS.put(new Cell(job.dimension, p.target), new Claim(id, now + 100));
+        workTarget(level, maid, p, now);
+    }
 
-        // 清理模式够不到 → 5 格内先挖一块开路
-        if (p.waitTicks > 20 && p.waitTicks % 20 == 0) {
-            BlockPos nearby = null;
-            double nd = Double.MAX_VALUE;
-            long now = gameTime;
-            for (BlockPos pos : p.remaining) {
-                double d2 = pos.distSqr(from);
-                if (d2 > 25.0D || claimedByOther(pos, maid, now)) {
+    /** 按层、分批建单。没有加载的格子稍后重试，避免把未扫描区域报告成完工。 */
+    private static boolean prepareLayer(ServerLevel level, EntityMaid maid, Progress p) {
+        if (!p.remaining.isEmpty()) return true;
+        Job job = p.job;
+        long width = (long) job.max.getZ() - job.min.getZ() + 1;
+        long count = width * ((long) job.max.getX() - job.min.getX() + 1);
+        int budget = 4096;
+        while (p.layer >= job.bottom && budget-- > 0) {
+            if (p.cursor >= count) {
+                if (!p.remaining.isEmpty()) return true;
+                p.layer--;
+                p.cursor = 0;
+                continue;
+            }
+            BlockPos pos = new BlockPos(job.min.getX() + (int)(p.cursor / width), p.layer,
+                    job.min.getZ() + (int)(p.cursor % width));
+            if (!level.hasChunkAt(pos)) {
+                if (!p.remaining.isEmpty()) return true;
+                idle(maid, p, "等待矿区加载");
+                p.nextAction = level.getGameTime() + 40;
+                return false;
+            }
+            p.cursor++;
+            BlockState st = level.getBlockState(pos);
+            if (p.stairCells.contains(pos)) {
+                if (isStableStep(st)) continue;
+                p.stairFill.add(pos);
+            }
+            if (mayBreak(level, maid, pos)) p.remaining.add(pos);
+        }
+        if (!p.remaining.isEmpty()) return true;
+        if (p.layer < job.bottom) {
+            if (!p.scanned) {
+                p.scanned = true;
+                p.needsTool = false;
+                p.skipUntil.clear();
+                p.deferred.clear();
+                p.layer = job.top;
+                p.cursor = 0;
+                p.nextAction = level.getGameTime() + 10;
+            } else if (p.needsTool && p.deferred.isEmpty()) {
+                idle(maid,p,"镐等级不足，请换镐");
+                p.needsTool = false;
+                p.layer = job.top;
+                p.cursor = 0;
+                p.nextAction = level.getGameTime()+200;
+            } else if (!p.deferred.isEmpty()) {
+                p.deferred.removeIf(pos -> level.hasChunkAt(pos) && !mayBreak(level, maid, pos));
+                if (!p.deferred.isEmpty()) {
+                    p.remaining.addAll(p.deferred);
+                    p.deferred.clear();
+                    idle(maid, p, "扫尾暂不可达 " + p.remaining.size() + " 格");
+                    p.nextAction = level.getGameTime() + 200;
+                }
+            } else {
+                beginReturn(level, maid, p, false);
+            }
+        }
+        return false;
+    }
+
+    private static void scan(ServerLevel level, EntityMaid maid, Progress p, long now) {
+        boolean auto = p.job.mode == Mode.AUTO;
+        p.remaining.clear();
+        p.needsTool = false;
+        for (BlockPos ore : OreHunter.scan(level, maid.blockPosition(), auto ? 20 : 32, p.bounds, p.job.tier)) {
+            if (mayBreak(level, maid, ore)) p.remaining.add(ore);
+        }
+        p.nextScan = now + (p.remaining.isEmpty() ? 60 : 40);
+        MaidMining.debug("[找矿] {} 模式={} 目标={}", maid.getUUID(), p.job.mode, p.remaining.size());
+    }
+
+    private static BlockPos pick(ServerLevel level, EntityMaid maid, Progress p, long now) {
+        BlockPos best = null;
+        double score = Double.MAX_VALUE;
+        p.held = false;
+        var it = p.remaining.iterator();
+        // 暂时占用与永久不可挖分开；别人放弃后仍可继续。
+        while (it.hasNext()) {
+            BlockPos pos = it.next();
+            if (!level.hasChunkAt(pos)) { p.held = true; continue; }
+            if (!mayBreak(level, maid, pos)) {
+                it.remove();
+                continue;
+            }
+            if (claimed(p, pos, maid, now)) { p.held = true; continue; }
+            if (p.skipUntil.getOrDefault(pos, 0L) > now) continue;
+            double cost = pos.distSqr(maid.blockPosition());
+            if (p.job.mode != Mode.CLEAR) {
+                var st = level.getBlockState(pos);
+                if (!OreHunter.isOre(st) || !OreHunter.passTier(st, p.job.tier)) {
+                    it.remove();
                     continue;
                 }
-                if (d2 < nd) {
-                    nd = d2;
-                    nearby = pos;
-                }
+                cost = (cost + 1) / (10 + OreHunter.value(st));
             }
-            if (nearby != null) {
-                p.target = nearby;
-                p.waitTicks = 0;
+            if (cost < score) {
+                best = pos;
+                score = cost;
+            }
+        }
+        return best;
+    }
+
+    /** 探挖只选可直接触及的方块，绝不穿过基岩、机器或未加载区块。 */
+    private static BlockPos probe(ServerLevel level, EntityMaid maid, Progress p, long now) {
+        BlockPos feet = maid.blockPosition();
+        for (Direction dir : new Direction[]{Direction.DOWN, Direction.NORTH, Direction.SOUTH,
+                Direction.EAST, Direction.WEST, Direction.UP}) {
+            BlockPos pos = dir == Direction.UP ? feet.above(2) : feet.relative(dir);
+            if (!mayBreak(level, maid, pos) || claimed(p, pos, maid, now)
+                    || p.skipUntil.getOrDefault(pos,0L) > now) continue;
+            if (dir == Direction.DOWN && !safeFloor(level, pos)) continue;
+            if (OreHunter.isOre(level.getBlockState(pos)) && !OreHunter.passTier(level.getBlockState(pos), p.job.tier)) continue;
+            return pos;
+        }
+        return null;
+    }
+    private static boolean safeFloor(ServerLevel level, BlockPos pos) {
+        for (int i=1; i<=3; i++) {
+            BlockState below = level.getBlockState(pos.below(i));
+            if (!below.getFluidState().isEmpty()) return false;
+            if (below.isSolid()) return true;
+        }
+        return false;
+    }
+
+    private static void noTarget(ServerLevel level, EntityMaid maid, Progress p, long now) {
+        if (p.held) {
+            idle(maid, p, "等待认领或区块");
+            p.nextAction = now + 10;
+        } else if (p.needsTool && p.remaining.isEmpty()) {
+            idle(maid,p,"镐等级不足，请换镐");
+            p.nextAction = now+20;
+        } else if (p.job.mode == Mode.AUTO) {
+            idle(maid, p, "等待安全探挖点");
+            p.nextAction = now + 20;
+        } else if (p.job.mode == Mode.CLEAR) {
+            if (!p.remaining.isEmpty()) {
+                idle(maid, p, "暂不可达 " + p.remaining.size() + " 格");
+                p.nextAction = now + 10;
+            }
+        } else {
+            // 找矿模式只有连续空扫且没有待重试目标时才收工。
+            if (p.remaining.isEmpty() && ++p.idle >= 600) {
+                beginReturn(level, maid, p, false);
                 return;
             }
-        }
-
-        p.waitTicks++;
-        if (p.heartbeat % 10 == 0 || maid.getNavigation().isDone()) {
-            maid.getNavigation().moveTo(best.getX() + 0.5, best.getY(), best.getZ() + 0.5, 0.5D);
-        }
-        if (p.waitTicks > SKIP_TICKS) {
-            p.remaining.remove(best);
-            p.target = null;
-            p.waitTicks = 0;
+            if (p.wander == null || p.heartbeat % 60 == 0 || p.wander.distSqr(maid.blockPosition()) < 4)
+                p.wander = randomSpotIn(p.bounds);
+            walk(maid, p, p.wander, now, "找矿");
+            idle(maid, p, "搜索矿石");
         }
     }
 
-    // ------------------------------------------------------------------
+    private static void walk(EntityMaid maid, Progress p, BlockPos goal, long now, String source) {
+        if (now < p.nextMove && goal.equals(p.lastGoal)) return;
+        if (!goal.equals(p.lastGoal) || maid.getNavigation().isDone() || now >= p.nextMove + 20) {
+            p.nextMove = now + 10;
+            p.lastGoal = goal;
+            maid.getNavigation().moveTo(goal.getX()+0.5D, goal.getY(), goal.getZ()+0.5D, 0.65D);
+            MaidMining.debug("[导航] {} t={} {} → {} 站={} 半径={} 目标={}", maid.getUUID(), now, source, goal,
+                    p.job.station, maid.getRestrictRadius(), p.target);
+        }
+    }
 
-    /**
-     * 这一格能不能当台阶：
-     * 矿物（要挖走）、沙砾/沙子/混凝土粉末（会掉落，塌了就断）都不行。
-     */
+    private static void workTarget(ServerLevel level, EntityMaid maid, Progress p, long now) {
+        BlockPos goal = p.target;
+        BlockPos here = maid.blockPosition();
+        double dist = goal.distSqr(here);
+        if (dist <= REACH_SQR) {
+            BlockState before = level.getBlockState(goal);
+            int result = harvest(level, maid, goal);
+            p.remaining.remove(goal);
+            release(p, maid);
+            if (result == 0) {
+                p.skipUntil.put(goal, now + 100);
+                if (p.job.mode == Mode.CLEAR) p.deferred.add(goal);
+                return;
+            }
+            maid.getNavigation().stop();
+            p.nextAction = now + BREAK_INTERVAL + 1;
+            sealFluids(level, maid, goal);
+            if (p.job.mode != Mode.CLEAR && OreHunter.isOre(before)) {
+                OreHunter.expandVein(level, goal, before, p.remaining, 64, p.bounds);
+                p.nextScan = Math.min(p.nextScan, now + 20);
+            }
+            p.mined++;
+            var tag = maid.getPersistentData();
+            if (p.mined % TORCH_EVERY == 0 && (!tag.contains("maidmining_torch_enabled")
+                    || tag.getBoolean("maidmining_torch_enabled"))) {
+                placeWallTorch(level, goal, p.remaining, p.bounds);
+            }
+            if (p.full >= (p.job.mode == Mode.AUTO ? 2 : 5)) beginReturn(level, maid, p, true);
+            return;
+        }
+        if (dist < p.closest) {
+            p.closest = dist;
+            p.waitTicks = 0;
+        }
+        if (++p.waitTicks > 80) {
+            p.skipUntil.put(goal, now + 200);
+            if (p.job.mode == Mode.CLEAR) {
+                p.remaining.remove(goal);
+                p.deferred.add(goal);
+            }
+            MaidMining.debug("[跳过] {} 暂时无法到达 {}", maid.getUUID(), goal);
+            release(p, maid);
+            maid.getNavigation().stop();
+            return;
+        }
+        if (p.job.mode != Mode.CLEAR && p.waitTicks > 15 && p.waitTicks % 5 == 0
+                && OreTunnel.step(level, maid, goal)) {
+            p.nextAction = now + 5;
+            p.lastGoal = null;
+            if (p.full >= (p.job.mode == Mode.AUTO ? 2 : 5)) beginReturn(level, maid, p, true);
+            return;
+        }
+        BlockPos stand = standPos(level, goal, here);
+        walk(maid, p, stand == null ? goal.above() : stand, now, "开挖");
+    }
+
+    private static void unload(ServerLevel level, EntityMaid maid, BlockPos station) {
+        StationStorage.deposit(level, maid, station);
+        StationStorage.feed(level, maid, station, 32, 64);
+    }
+
+    private static void beginReturn(ServerLevel level, EntityMaid maid, Progress p, boolean full) {
+        release(p, maid);
+        maid.getNavigation().stop();
+        p.full = 0;
+        BlockPos station = p.job.station;
+        if (station == null) {
+            if (!full) p.phase = Phase.DONE;
+            else p.nextAction = level.getGameTime() + 40;
+            return;
+        }
+        p.phase = full ? Phase.RETURN_FULL : Phase.RETURN_DONE;
+        p.returnTicks = p.stationWait = p.smeltIdle = 0;
+        p.lastReason = "";
+        p.stairIndex = -1;
+        p.stairWaitTicks = 0;
+        if (p.job.mode == Mode.AUTO) {
+            p.autoSpot = maid.blockPosition();
+            AutoReturn.begin(maid, station, p.autoSpot);
+            teleportSafe(level, maid, station);
+        }
+        MaidMining.debug("[回站] {} 原因={} 站={}", maid.getUUID(), p.phase, station);
+    }
+
+    private static boolean teleportSafe(ServerLevel level, EntityMaid maid, BlockPos around) {
+        return teleportSafe(level, maid, around, null);
+    }
+
+    private static boolean teleportSafe(ServerLevel level, EntityMaid maid, BlockPos around, BlockPos avoid) {
+        BlockPos pos = findLanding(level, maid, around, avoid, false);
+        return pos != null && land(maid, pos);
+    }
+
+    private static BlockPos findLanding(ServerLevel level, EntityMaid maid, BlockPos around, BlockPos avoid,
+                                        boolean recall) {
+        if (!level.hasChunkAt(around)) return null;
+        BlockPos first = recall ? around.above() : around;
+        if (!AutoReturn.near(first, avoid) && canLand(level, maid, first)) return first;
+        for (int dy : new int[]{0,1,-1,2,-2,3,-3}) {
+            for (BlockPos pos : BlockPos.betweenClosed(around.offset(-1,dy,-1), around.offset(1,dy,1))) {
+                if (!pos.equals(first) && !AutoReturn.near(pos, avoid) && canLand(level, maid, pos))
+                    return pos.immutable();
+            }
+        }
+        return null;
+    }
+
+    private static boolean canLand(ServerLevel level, EntityMaid maid, BlockPos pos) {
+        if (!level.isInWorldBounds(pos.below()) || !level.isInWorldBounds(pos.above())
+                || !level.getWorldBorder().isWithinBounds(pos) || !level.hasChunkAt(pos)
+                || !free(level, pos) || !free(level, pos.above()) || !level.getBlockState(pos.below()).isSolid()
+                || !level.getFluidState(pos).isEmpty() || !level.getFluidState(pos.above()).isEmpty()) return false;
+        var box = maid.getBoundingBox().move(pos.getX()+0.5D-maid.getX(),pos.getY()-maid.getY(),
+                pos.getZ()+0.5D-maid.getZ());
+        return level.noCollision(maid, box);
+    }
+
+    private static boolean land(EntityMaid maid, BlockPos pos) {
+        maid.teleportTo(pos.getX()+0.5D,pos.getY(),pos.getZ()+0.5D);
+        maid.getNavigation().stop();
+        maid.setDeltaMovement(net.minecraft.world.phys.Vec3.ZERO);
+        maid.fallDistance = 0;
+        return maid.blockPosition().equals(pos);
+    }
+
+    private static void handleStation(ServerLevel level, EntityMaid maid, Progress p, long now) {
+        BlockPos station = p.job.station;
+        if (p.job.mode == Mode.AUTO && (p.autoSpot == null || !p.autoSpot.equals(AutoReturn.read(maid, station)))) {
+            AutoReturn.requireReturn(maid);
+            p.phase = Phase.WAIT_SITE;
+            maid.getNavigation().stop();
+            return;
+        }
+        if (!AutoReturn.near(maid.blockPosition(), station)) {
+            if (++p.returnTicks >= 1200) {
+                p.returnTicks = 0;
+                teleportSafe(level, maid, station);
+                return;
+            }
+            if (maid.blockPosition().getY() < station.getY() && stairNavigate(level, maid, p, station)) return;
+            if (p.returnTicks % 20 == 0 && maid.getNavigation().isDone() && BridgeUp.step(level, maid, station)) return;
+            walk(maid, p, station, now, "回站");
+            return;
+        }
+        if (p.phase == Phase.RETURN_DONE || p.phase == Phase.RETURN_FULL) {
+            maid.getNavigation().stop();
+            p.phase = p.phase == Phase.RETURN_FULL ? Phase.UNLOAD : Phase.SMELT;
+            p.lastGoal = null;
+        }
+        if (p.stationWait++ % 40 != 0) return;
+        if (p.job.mode == Mode.CLEAR) fillStairStep(level, maid, p);
+        unload(level, maid, station);
+        if (p.phase == Phase.UNLOAD) {
+            if (p.stationWait <= 40) return;
+            if (StationStorage.bagFull(maid)) {
+                idle(maid,p,"等待储物空间");
+                return;
+            }
+            if (p.job.mode == Mode.AUTO) {
+                // 远处的矿点被堵时，不能把卸货区内的相邻空位当成返回成功。
+                BlockPos avoid = AutoReturn.near(p.autoSpot, station) ? null : station;
+                if (!teleportSafe(level, maid, p.autoSpot, avoid)) {
+                    idle(maid,p,"等待安全返回点");
+                    return;
+                }
+                p.autoSpot = null;
+                AutoReturn.startMining(maid, station);
+            }
+            PlacedTracker.cleanup(level, maid.getUUID());
+            p.phase = Phase.MINE;
+            p.lastReason = "";
+            p.nextScan = 0;
+        } else if (p.phase == Phase.SMELT) {
+            var result = Smelting.process(level, maid, station, 4);
+            p.lastReason = result.waiting();
+            if (result.work() > 0 || !p.lastReason.isEmpty()) p.smeltIdle = 0;
+            else if (++p.smeltIdle >= 8) {
+                unload(level, maid, station);
+                PlacedTracker.cleanup(level, maid.getUUID());
+                p.phase = Phase.DONE;
+                maid.getNavigation().stop();
+            }
+        }
+    }
+
+    static boolean inFootprint(BlockPos pos, BlockPos[] bounds) {
+        return bounds == null || pos.getX() >= bounds[0].getX() && pos.getX() <= bounds[1].getX()
+                && pos.getZ() >= bounds[0].getZ() && pos.getZ() <= bounds[1].getZ();
+    }
+
+    static boolean allowPlacement(ServerLevel level, EntityMaid maid, BlockPos pos) {
+        Progress p = PROGRESS.get(maid.getUUID());
+        return p != null && (p.job.mode != Mode.AUTO || p.phase == Phase.MINE)
+                && p.job.contains(pos) && level.hasChunkAt(pos)
+                && level.getWorldBorder().isWithinBounds(pos)
+                && !pos.equals(p.job.station) && !level.getBlockState(pos).hasBlockEntity();
+    }
+
+    static boolean mayBreak(ServerLevel level, EntityMaid maid, BlockPos pos) {
+        Progress p = PROGRESS.get(maid.getUUID());
+        if (!allowPlacement(level, maid, pos) || PlacedTracker.isOurs(level, pos)) return false;
+        BlockState st = level.getBlockState(pos);
+        if (st.isAir() || !st.getFluidState().isEmpty() || st.getDestroySpeed(level, pos) < 0
+                || st.is(Blocks.OBSIDIAN) || st.is(Blocks.CRYING_OBSIDIAN)
+                || st.getBlock() instanceof com.gzx.maidmining.block.MiningStationBlock
+                || st.getBlock() instanceof TorchBlock) return false;
+        if (p.stairCells.contains(pos) && (!p.stairFill.contains(pos) || isStableStep(st))) return false;
+        // 与原版相同，只有标记为需要合适工具的方块才校验采掘等级。
+        if (st.requiresCorrectToolForDrops() && !maid.getMainHandItem().isCorrectToolForDrops(st)) {
+            p.needsTool = true;
+            return false;
+        }
+        return true;
+    }
+
+    /** 所有破坏入口共用最后一道校验。只有实际破坏成功才发掉落。 */
+    static int harvest(ServerLevel level, EntityMaid maid, BlockPos pos) {
+        if (!mayBreak(level, maid, pos) || !MiningTask.hasPickaxe(maid)
+                || claimed(PROGRESS.get(maid.getUUID()), pos, maid, level.getGameTime())) return 0;
+        Progress p = PROGRESS.get(maid.getUUID());
+        BlockState before = level.getBlockState(pos);
+        if (p.job.station == null && StationStorage.bagFull(maid)) return 0;
+        if (p.oreTarget && pos.equals(p.target)
+                && (!OreHunter.isOre(before) || !OreHunter.passTier(before,p.job.tier))) return 0;
+        // 按实持镐计算战利品（含时运、精准采集），不执行扣耐久的 mineBlock。
+        List<ItemStack> drops = Block.getDrops(before, level, pos, null, maid, maid.getMainHandItem());
+        if (!level.destroyBlock(pos, false)) return 0;
+        // 刚刚挖掉的台阶先补；不要让更深处的天然洞穴耗尽补路材料。
+        if (p.stairCells.contains(pos)) p.stairFill.addFirst(pos);
+        maid.swing(InteractionHand.MAIN_HAND);
+        boolean full = false;
+        for (var item : drops) {
+            ItemStack rest = StationStorage.give(maid, item);
+            if (!rest.isEmpty()) {
+                Block.popResource(level, pos, rest);
+                full = true;
+            }
+        }
+        p.full = full ? p.full + 1 : 0;
+        return full ? 2 : 1;
+    }
+
     private static boolean isStableStep(BlockState st) {
-        if (st.isAir() || st.hasBlockEntity() || !st.getFluidState().isEmpty()) {
-            return false;
+        return st.isSolid() && !st.hasBlockEntity() && st.getFluidState().isEmpty()
+                && !(st.getBlock() instanceof FallingBlock) && !OreHunter.isOre(st);
+    }
+
+    private static boolean fillStairStep(ServerLevel level, EntityMaid maid, Progress p) {
+        if (p.stairFill.isEmpty()) return false;
+        var inv = maid.getAvailableBackpackInv();
+        int slot = BlockPicking.findSlot(inv);
+        if (slot < 0) return false;
+        ItemStack stack = inv.getStackInSlot(slot);
+        BlockState state = ((BlockItem)stack.getItem()).getBlock().defaultBlockState();
+        var iter = p.stairFill.iterator();
+        while (iter.hasNext()) {
+            BlockPos pos = iter.next();
+            if (pos.distSqr(maid.blockPosition()) > 36 || !allowPlacement(level, maid, pos)) continue;
+            if (isStableStep(level.getBlockState(pos))) {
+                iter.remove();
+                continue;
+            }
+            if (!level.getBlockState(pos).isAir()
+                    || !level.getEntities(null, new net.minecraft.world.phys.AABB(pos)).isEmpty()) continue;
+            if (!level.setBlock(pos, state, 3)) continue;
+            stack.shrink(1);
+            iter.remove();
+            return true;
         }
-        if (st.is(Blocks.GRAVEL) || st.is(Blocks.SAND) || st.is(Blocks.RED_SAND)
-                || st.is(Blocks.SUSPICIOUS_SAND) || st.is(Blocks.SUSPICIOUS_GRAVEL)
-                || st.is(Blocks.WHITE_CONCRETE_POWDER) || st.is(Blocks.ORANGE_CONCRETE_POWDER)
-                || st.is(Blocks.MAGENTA_CONCRETE_POWDER) || st.is(Blocks.LIGHT_BLUE_CONCRETE_POWDER)
-                || st.is(Blocks.YELLOW_CONCRETE_POWDER) || st.is(Blocks.LIME_CONCRETE_POWDER)
-                || st.is(Blocks.PINK_CONCRETE_POWDER) || st.is(Blocks.GRAY_CONCRETE_POWDER)
-                || st.is(Blocks.LIGHT_GRAY_CONCRETE_POWDER) || st.is(Blocks.CYAN_CONCRETE_POWDER)
-                || st.is(Blocks.PURPLE_CONCRETE_POWDER) || st.is(Blocks.BLUE_CONCRETE_POWDER)
-                || st.is(Blocks.BROWN_CONCRETE_POWDER) || st.is(Blocks.GREEN_CONCRETE_POWDER)
-                || st.is(Blocks.RED_CONCRETE_POWDER) || st.is(Blocks.BLACK_CONCRETE_POWDER)
-                || st.is(net.minecraft.tags.BlockTags.SAND)) {
-            return false;
-        }
-        return !OreHunter.isOre(st);
+        return false;
     }
 
     /** 每跑最多几级 */
     private static final int STAIR_RUN_MAX = 8;
-
-    /** stairKeepSet 顺带把有序路点放这里（避免改一堆签名） */
-    private static final ThreadLocal<java.util.List<BlockPos>> STAIR_PATH_HOLDER
-            = ThreadLocal.withInitial(java.util.ArrayList::new);
 
     /**
      * 算出「双跑回转楼梯」要保留的方块。
@@ -761,7 +803,7 @@ public class MineBehavior extends Behavior<EntityMaid> {
      * <p><b>每跑几级不是写死的</b>：从 8 往下试，取第一个"不叠方块、且上下都能走通"的
      * （在本地用同样算法验证过：同列不会出现相邻两层、任意两块之间落差为 1 可通行）。</p>
      */
-    private static java.util.Set<BlockPos> stairKeepSet(EntityMaid maid, BlockPos[] bnd, int bottomY) {
+    private static java.util.Set<BlockPos> stairKeepSet(EntityMaid maid, BlockPos[] bnd, int bottomY, List<BlockPos> waypoints) {
         java.util.Set<BlockPos> keep = new java.util.HashSet<>();
         int minX = Math.min(bnd[0].getX(), bnd[1].getX());
         int maxX = Math.max(bnd[0].getX(), bnd[1].getX());
@@ -839,7 +881,7 @@ public class MineBehavior extends Behavior<EntityMaid> {
                 }
                 ordered.add(new BlockPos(px, c[1], pz));
             }
-            STAIR_PATH_HOLDER.set(ordered);
+            waypoints.addAll(ordered);
             return keep;
         }
         return keep;
@@ -951,60 +993,9 @@ public class MineBehavior extends Behavior<EntityMaid> {
         }
 
         if (p.heartbeat % 8 == 0 || maid.getNavigation().isDone()) {
-            maid.getNavigation().moveTo(cur.getX() + 0.5D, cur.getY(), cur.getZ() + 0.5D, 0.6D);
+            maid.getNavigation().moveTo(cur.getX() + 0.5D, cur.getY() + 1, cur.getZ() + 0.5D, 0.6D);
         }
         return true;
-    }
-
-    /**
-     * 把台阶缺的那一块补上（原位置是沙砾/沙子/矿物，挖掉后用背包里的实心方块铺一块）。
-     *
-     * @return true 表示这一 tick 已经去补块了
-     */
-    private static boolean fillStairStep(ServerLevel level, EntityMaid maid, Progress p) {
-        if (p.stairFill.isEmpty()) {
-            return false;
-        }
-        BlockPos near = null;
-        double nd = Double.MAX_VALUE;
-        for (BlockPos pos : p.stairFill) {
-            double d = pos.distSqr(maid.blockPosition());
-            if (d > 36.0D) {
-                continue;
-            }
-            if (d < nd) {
-                nd = d;
-                near = pos;
-            }
-        }
-        if (near == null) {
-            return false;
-        }
-        BlockState here = level.getBlockState(near);
-        if (!here.isAir()) {
-            return false;                              // 还没挖掉 / 已经有方块了
-        }
-        var inv = maid.getMaidInv();
-        for (int i = 0; i < inv.getSlots(); i++) {
-            ItemStack stack = inv.getStackInSlot(i);
-            if (!(stack.getItem() instanceof net.minecraft.world.item.BlockItem bi)) {
-                continue;
-            }
-            BlockState placed = bi.getBlock().defaultBlockState();
-            if (!isStableStep(placed)) {
-                continue;                              // 别拿沙砾去补台阶
-            }
-            level.setBlock(near, placed, 3);
-            PlacedTracker.record(level, near, bi.getBlock(), maid.getUUID());
-            stack.shrink(1);
-            if (stack.isEmpty()) {
-                inv.setStackInSlot(i, ItemStack.EMPTY);
-            }
-            p.stairFill.remove(near);
-            MaidMining.LOGGER.info("[补台阶] 在 {} 铺了 {}", near, placed.getBlock());
-            return true;
-        }
-        return false;
     }
 
     /** 她是不是站在台阶的某一端（顶端/底端）——这一段允许垫高，因为常常差 1~2 格跳不上来 */
@@ -1019,26 +1010,6 @@ public class MineBehavior extends Behavior<EntityMaid> {
         return from.distSqr(top) <= 25.0D || from.distSqr(bottom) <= 25.0D;
     }
 
-    private static final String NBT_STAIR_CELLS = "maidmining_stair_cells";
-
-    /** 把台阶坐标存进女仆 NBT（跨会话保留，防止旧台阶失去保护） */
-    private static void saveStairCells(EntityMaid maid, java.util.Set<BlockPos> cells) {
-        long[] arr = new long[cells.size()];
-        int i = 0;
-        for (BlockPos pos : cells) {
-            arr[i++] = pos.asLong();
-        }
-        maid.getPersistentData().putLongArray(NBT_STAIR_CELLS, arr);
-    }
-
-    /** 读出以前记录过的台阶，合并进当前集合 */
-    private static void loadStairCells(EntityMaid maid, java.util.Set<BlockPos> into) {
-        long[] arr = maid.getPersistentData().getLongArray(NBT_STAIR_CELLS);
-        for (long v : arr) {
-            into.add(BlockPos.of(v));
-        }
-    }
-
     /** 这格是不是我们留的台阶（是的话任何情况都不许挖） */
     static boolean isStairCell(EntityMaid maid, BlockPos pos) {
         Progress p = PROGRESS.get(maid.getUUID());
@@ -1050,44 +1021,6 @@ public class MineBehavior extends Behavior<EntityMaid> {
         Progress p = PROGRESS.get(maid.getUUID());
         return p != null && !p.stairCells.isEmpty();
     }
-
-    /** 附近（给定距离内）有没有台阶格 */
-    static boolean nearStairCell(EntityMaid maid, double radius) {
-        Progress p = PROGRESS.get(maid.getUUID());
-        if (p == null || p.stairCells.isEmpty()) {
-            return false;
-        }
-        double r2 = radius * radius;
-        for (BlockPos c : p.stairCells) {
-            if (c.distSqr(maid.blockPosition()) <= r2) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
-     * 选"下一级台阶"：朝着 goal 的方向，只差 1 层的最近那格。
-     * 一次只走一级，且锁定到走到为止 —— 否则会在两层之间来回跑。
-     */
-    private static BlockPos pickStairStep(Progress p, BlockPos from, BlockPos goal) {
-        int dir = goal.getY() > from.getY() ? 1 : -1;
-        BlockPos best = null;
-        double bestScore = Double.MAX_VALUE;
-        for (BlockPos c : p.stairCells) {
-            int dy = c.getY() - from.getY();
-            if (dy * dir <= 0 || Math.abs(dy) > 2) {
-                continue;                                  // 只要朝目标方向、差 1~2 层
-            }
-            double score = Math.abs(dy) * 10.0D + c.distSqr(from);
-            if (score < bestScore) {
-                bestScore = score;
-                best = c;
-            }
-        }
-        return best;
-    }
-
 
     /** 校验：不越界、同列不叠相邻层、上下都能走通 */
     private static boolean stairValid(java.util.List<int[]> cells, int len, int aMin) {
@@ -1143,195 +1076,6 @@ public class MineBehavior extends Behavior<EntityMaid> {
         return seen.size() == all.size();
     }
 
-    private void buildList(ServerLevel level, EntityMaid maid, Progress p, BlockPos[] bnd, String sig,
-                           int myIndex, int total) {
-        int down = maid.getPersistentData().getInt(NBT_DEPTH);
-        if (!maid.getPersistentData().contains(NBT_DEPTH)) {
-            down = DEFAULT_DEPTH;
-        }
-        if (down < 0 || down > 256) {
-            down = 0;
-        }
-        if (down == 0) {
-            down = 1;
-        }
-        int up = Math.max(0, Math.min(128, maid.getPersistentData().getInt(NBT_UP)));
-
-        int cornerTop = Math.max(bnd[0].getY(), bnd[1].getY());
-        int topY = Math.min(level.getMaxBuildHeight() - 1, cornerTop + up);
-        int bottomY = Math.max(level.getMinBuildHeight(), cornerTop - down + 1);
-
-        int x1 = bnd[0].getX();
-        int x2 = bnd[1].getX();
-        // 不分条：所有女仆挖同一片，一层一层往下（靠"抢格子"避免重复）
-        // 分条会让各人进度不一样 → 一边挖到深处、另一边还高高的
-
-        // ===== 双跑回转楼梯（贴离工作站最近的那面墙）=====
-        java.util.Set<BlockPos> stairKeep = stairKeepSet(maid, bnd, bottomY);
-        // 老台阶（以前版本留下的）也要一起保护，否则会被当成普通方块挖掉
-        loadStairCells(maid, stairKeep);
-        p.stairCells = stairKeep;
-        p.stairPath = new java.util.ArrayList<>(STAIR_PATH_HOLDER.get());
-        p.stairIndex = -1;
-        saveStairCells(maid, stairKeep);
-        int kept = 0;
-
-        List<BlockPos> list = new ArrayList<>();
-        for (int y = topY; y >= bottomY; y--) {
-            for (int x = x1; x <= x2; x++) {
-                for (int z = Math.min(bnd[0].getZ(), bnd[1].getZ());
-                        z <= Math.max(bnd[0].getZ(), bnd[1].getZ()); z++) {
-                    BlockPos pos = new BlockPos(x, y, z);
-                    if (stairKeep.contains(pos)) {
-                        if (isStableStep(level.getBlockState(pos))) {
-                            kept++;
-                            continue;                  // 台阶：原地保留
-                        }
-                        // 会掉落/是矿物 → 这一格还是要挖，但挖完要用圆石补一块
-                        p.stairFill.add(pos);
-                    }
-                    if (PlacedTracker.isOurs(pos)) {
-                        continue;                      // 自己补的方块，不挖
-                    }
-                    if (isMineable(level.getBlockState(pos))) {
-                        list.add(pos);
-                    }
-                }
-            }
-        }
-        p.remaining = new HashSet<>(list);
-        p.areaSig = sig;
-        p.topLayerDirty = true;
-        p.mined = 0;
-        p.target = null;
-        p.waitTicks = 0;
-        MaidMining.LOGGER.info("[分配] 区域 {} → {}，可挖 {} 格（y {} → {}），留台阶 {} 格（第 {}/{} 只）",
-                bnd[0], bnd[1], list.size(), topY, bottomY, kept, myIndex + 1, total);
-    }
-
-    /** 同一片区域里有几只女仆，我是第几只（按 UUID 排序，稳定） */
-    private static int[] groupIndex(ServerLevel level, EntityMaid maid, BlockPos[] bnd) {
-        int[] mine = maid.getPersistentData().getIntArray(EntityMaidArea.TAG);
-        if (mine.length != 6) {
-            return new int[]{0, 1};
-        }
-        var box = new net.minecraft.world.phys.AABB(
-                Math.min(bnd[0].getX(), bnd[1].getX()) - 256, level.getMinBuildHeight(),
-                Math.min(bnd[0].getZ(), bnd[1].getZ()) - 256,
-                Math.max(bnd[0].getX(), bnd[1].getX()) + 256, level.getMaxBuildHeight(),
-                Math.max(bnd[0].getZ(), bnd[1].getZ()) + 256);
-        List<EntityMaid> same = new ArrayList<>();
-        for (EntityMaid m : level.getEntitiesOfClass(EntityMaid.class, box)) {
-            int[] a = m.getPersistentData().getIntArray(EntityMaidArea.TAG);
-            if (a.length == 6 && java.util.Arrays.equals(a, mine)) {
-                same.add(m);
-            }
-        }
-        same.sort(java.util.Comparator.comparing(m -> m.getUUID().toString()));
-        for (int i = 0; i < same.size(); i++) {
-            if (same.get(i).getId() == maid.getId()) {
-                return new int[]{i, same.size()};
-            }
-        }
-        return new int[]{0, Math.max(1, same.size())};
-    }
-
-    /**
-     * 挑一个要挖的方块。
-     *
-     * <p>清理模式：全体对齐到「整个区域最高、还没人认领的那一层」，同层挑最近的
-     * —— 这样所有女仆都在同一层干活，不会一边挖到深处、另一边还高高的。</p>
-     *
-     * <p>找矿模式：挑最近的矿。</p>
-     */
-    private BlockPos pickTarget(BlockPos from, Progress p, EntityMaid maid) {
-        long now = System.currentTimeMillis() / 50L;
-        boolean oreMode = maid.getPersistentData().getInt("maidmining_mode") == 1;
-
-        if (oreMode) {
-            BlockPos best = null;
-            double bd = Double.MAX_VALUE;
-            for (BlockPos pos : p.remaining) {
-                if (skipThis(pos, p, maid, now)) {
-                    continue;
-                }
-                double d = pos.distSqr(from);
-                if (d < bd) {
-                    bd = d;
-                    best = pos;
-                }
-            }
-            if (best != null) {
-                claim(best, maid, now);
-            }
-            return best;
-        }
-
-        // 清理模式：先定"该挖哪一层"
-        int topLayer = topLayerOf(p, maid, now);
-        if (topLayer == Integer.MIN_VALUE) {
-            return null;
-        }
-
-        BlockPos bestTop = null, bestAny = null;
-        double dTop = Double.MAX_VALUE, dAny = Double.MAX_VALUE;
-        for (BlockPos pos : p.remaining) {
-            if (skipThis(pos, p, maid, now)) {
-                continue;
-            }
-            double d = pos.distSqr(from);
-            if (pos.getY() == topLayer && d < dTop) {
-                dTop = d;
-                bestTop = pos;
-            }
-            if (d < dAny) {
-                dAny = d;
-                bestAny = pos;
-            }
-        }
-        BlockPos best = bestTop != null ? bestTop : bestAny;
-        if (best != null) {
-            claim(best, maid, now);
-        }
-        return best;
-    }
-
-    /** 跳过：被别人认领 / 在解禁期内 */
-    private static boolean skipThis(BlockPos pos, Progress p, EntityMaid maid, long now) {
-        if (claimedByOther(pos, maid, now)) {
-            return true;
-        }
-        Long until = p.skipUntil.get(pos);
-        if (until != null) {
-            if (until > now) {
-                return true;
-            }
-            p.skipUntil.remove(pos);
-        }
-        return false;
-    }
-
-    /** 未认领方块里最高的一层；缓存起来，区域变化时置脏重算 */
-    private static int topLayerOf(Progress p, EntityMaid maid, long now) {
-        if (p.topLayer != Integer.MIN_VALUE && !p.topLayerDirty) {
-            return p.topLayer;
-        }
-        int top = Integer.MIN_VALUE;
-        for (BlockPos pos : p.remaining) {
-            if (claimedByOther(pos, maid, now)) {
-                continue;
-            }
-            if (pos.getY() > top) {
-                top = pos.getY();
-            }
-        }
-        p.topLayer = top;
-        p.topLayerDirty = false;
-        return top;
-    }
-
-    // ------------------------------------------------------------------
-
     private static BlockPos standPos(ServerLevel level, BlockPos target, BlockPos from) {
         int ty = target.getY();
         BlockPos best = null;
@@ -1358,56 +1102,6 @@ public class MineBehavior extends Behavior<EntityMaid> {
         return level.getBlockState(pos).getCollisionShape(level, pos).isEmpty();
     }
 
-    private static BlockPos approachBlock(ServerLevel level, EntityMaid maid, BlockPos ore,
-                                          Set<BlockPos> remaining) {
-        int[][] dirs = {{0, 1, 0}, {0, 0, 1}, {0, 0, -1}, {1, 0, 0}, {-1, 0, 0}};
-        for (int[] d : dirs) {
-            BlockPos side = ore.offset(d[0], d[1], d[2]);
-            if (isStairCell(maid, side)) {
-                continue;                        // 台阶不许当开路方块
-            }
-            if (remaining.contains(side)) {
-                return side;
-            }
-            var st = level.getBlockState(side);
-            if (st.isAir() || st.hasBlockEntity() || !st.getFluidState().isEmpty()) {
-                continue;
-            }
-            if (standPos(level, side, ore) != null || standPos(level, ore, side) != null) {
-                return side;
-            }
-        }
-        return null;
-    }
-
-    private static BlockPos safeSpotAbove(ServerLevel level, BlockPos target) {
-        for (int i = 0; i < 4; i++) {
-            BlockPos p = target.above(i);
-            if (free(level, p) && free(level, p.above()) && level.getBlockState(p.below()).isSolid()) {
-                return p;
-            }
-        }
-        int[][] dirs = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
-        for (int[] d : dirs) {
-            BlockPos p = target.offset(d[0], 1, d[1]);
-            if (free(level, p) && free(level, p.above()) && level.getBlockState(p.below()).isSolid()) {
-                return p;
-            }
-        }
-        return null;
-    }
-
-    private static BlockPos areaTopSpot(ServerLevel level, BlockPos[] bnd, BlockPos near) {
-        int top = Math.max(bnd[0].getY(), bnd[1].getY()) + 2;
-        for (int dy = 0; dy < 10; dy++) {
-            BlockPos p = new BlockPos(near.getX(), top - dy, near.getZ());
-            if (free(level, p) && free(level, p.above())) {
-                return p;
-            }
-        }
-        return new BlockPos(near.getX(), top, near.getZ());
-    }
-
     private static BlockPos randomSpotIn(BlockPos[] bnd) {
         int minX = Math.min(bnd[0].getX(), bnd[1].getX());
         int maxX = Math.max(bnd[0].getX(), bnd[1].getX());
@@ -1419,51 +1113,8 @@ public class MineBehavior extends Behavior<EntityMaid> {
                 rnd.nextInt(minZ, maxZ + 1));
     }
 
-    private static BlockPos nearestSpot(ServerLevel level, EntityMaid maid, Progress p) {
-        BlockPos best = null;
-        double bestD = Double.MAX_VALUE;
-        for (BlockPos pos : p.remaining) {
-            BlockPos spot = safeSpotAbove(level, pos);
-            if (spot == null) {
-                continue;
-            }
-            double d = spot.distSqr(maid.blockPosition());
-            if (d < bestD) {
-                bestD = d;
-                best = spot;
-            }
-        }
-        return best;
-    }
-
-    private static boolean buildPlatform(ServerLevel level, EntityMaid maid, BlockPos target) {
-        var inv = maid.getMaidInv();
-        int slot = BlockPicking.findSlot(inv);
-        if (slot < 0) {
-            return false;
-        }
-        ItemStack stack = inv.getStackInSlot(slot);
-        if (!(stack.getItem() instanceof net.minecraft.world.item.BlockItem bi)) {
-            return false;
-        }
-        BlockPos spot = target.above();
-        if (!free(level, spot) || !free(level, spot.above())) {
-            return false;
-        }
-        level.setBlock(spot, bi.getBlock().defaultBlockState(), 3);
-        PlacedTracker.record(level, spot, bi.getBlock(), maid.getUUID());
-        stack.shrink(1);
-        if (stack.isEmpty()) {
-            inv.setStackInSlot(slot, ItemStack.EMPTY);
-        }
-        maid.teleportTo(spot.getX() + 0.5D, spot.getY() + 1.0D, spot.getZ() + 0.5D);
-        maid.getNavigation().stop();
-        maid.fallDistance = 0.0F;
-        return true;
-    }
-
     private static void sealFluids(ServerLevel level, EntityMaid maid, BlockPos mined) {
-        var inv = maid.getMaidInv();
+        var inv = maid.getAvailableBackpackInv();
         int slot = BlockPicking.findSlot(inv);
         if (slot < 0) {
             return;
@@ -1479,9 +1130,8 @@ public class MineBehavior extends Behavior<EntityMaid> {
             }
             BlockPos n = mined.relative(d);
             var st = level.getBlockState(n);
-            if (!st.getFluidState().isEmpty() && st.getFluidState().isSource()) {
-                level.setBlock(n, bi.getBlock().defaultBlockState(), 3);
-                PlacedTracker.record(level, n, bi.getBlock(), maid.getUUID());
+            if (st.getBlock() instanceof LiquidBlock && st.getFluidState().isSource() && allowPlacement(level, maid, n)) {
+                if (!level.setBlock(n, bi.getBlock().defaultBlockState(), 3)) continue;
                 stack.shrink(1);
                 plugged++;
                 if (stack.isEmpty()) {
@@ -1492,103 +1142,8 @@ public class MineBehavior extends Behavior<EntityMaid> {
         }
     }
 
-    /** 挖掉一个方块，掉落直接进背包（挖隧道用，避免一地掉落物） */
-    static int harvest(ServerLevel level, EntityMaid maid, BlockPos pos) {
-        BlockState state = level.getBlockState(pos);
-        if (state.isAir()) {
-            return 0;
-        }
-        List<ItemStack> drops = Block.getDrops(state, level, pos, null, maid, maid.getMainHandItem());
-        level.destroyBlock(pos, false);
-        for (ItemStack stack : drops) {
-            ItemStack rest = com.gzx.maidmining.StationStorage.give(maid, stack);
-            if (!rest.isEmpty()) {
-                Block.popResource(level, pos, rest);   // 背包满 → 才掉地上
-            }
-        }
-        return 1;
-    }
-
-    private int mineOne(ServerLevel level, EntityMaid maid, BlockPos pos) {
-        BlockState state = level.getBlockState(pos);
-        if (!isMineable(state)) {
-            return 0;
-        }
-        boolean valuable = true;   // 全部捡（玩家要求：挖到的方块都收）
-        List<ItemStack> drops = valuable
-                ? Block.getDrops(state, level, pos, null, maid, maid.getMainHandItem())
-                : List.of();
-        level.destroyBlock(pos, false);
-
-        if (valuable) {
-            if (drops.isEmpty()) {
-                List<ItemStack> again = new ArrayList<>();
-                state.getDrops(new net.minecraft.world.level.storage.loot.LootParams.Builder(level)
-                        .withParameter(net.minecraft.world.level.storage.loot.parameters.LootContextParams.ORIGIN,
-                                net.minecraft.world.phys.Vec3.atCenterOf(pos))
-                        .withParameter(net.minecraft.world.level.storage.loot.parameters.LootContextParams.TOOL, maid.getMainHandItem())
-                        .withParameter(net.minecraft.world.level.storage.loot.parameters.LootContextParams.THIS_ENTITY, maid)
-                        .withParameter(net.minecraft.world.level.storage.loot.parameters.LootContextParams.BLOCK_STATE, state)).forEach(again::add);
-                drops = again;
-            }
-            boolean bagFull = false;
-            for (ItemStack stack : drops) {
-                ItemStack rest = com.gzx.maidmining.StationStorage.give(maid, stack);
-                if (!rest.isEmpty()) {
-                    bagFull = true;
-                    Block.popResource(level, pos, rest);   // 背包满了 → 多的掉地上
-                }
-            }
-            return bagFull ? 2 : 1;
-        }
-        return 1;
-    }
-
-    private boolean giveToMaid(ServerLevel level, EntityMaid maid, BlockPos pos, ItemStack stack) {
-        if (stack.isEmpty()) {
-            return true;
-        }
-        ItemEntity entity = new ItemEntity(level, pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5, stack.copy());
-        entity.setNoPickUpDelay();
-        level.addFreshEntity(entity);
-        boolean ok;
-        try {
-            ok = maid.pickupItem(entity, false);
-        } catch (Throwable t) {
-            ok = false;
-        }
-        if (ok && !entity.isRemoved()) {
-            entity.discard();
-        }
-        return ok;
-    }
-
-    private boolean isMineable(BlockState state) {
-        if (state.isAir() || !state.getFluidState().isEmpty()) {
-            return false;
-        }
-        return !state.is(Blocks.BEDROCK) && !state.is(Blocks.OBSIDIAN) && !state.is(Blocks.CRYING_OBSIDIAN);
-    }
-
-    private boolean isValuable(BlockState state) {
-        return state.is(Blocks.ANDESITE) || isOre(state);
-    }
-
-    private boolean isOre(BlockState state) {
-        return state.is(Blocks.COAL_ORE) || state.is(Blocks.DEEPSLATE_COAL_ORE)
-                || state.is(Blocks.IRON_ORE) || state.is(Blocks.DEEPSLATE_IRON_ORE)
-                || state.is(Blocks.COPPER_ORE) || state.is(Blocks.DEEPSLATE_COPPER_ORE)
-                || state.is(Blocks.GOLD_ORE) || state.is(Blocks.DEEPSLATE_GOLD_ORE)
-                || state.is(Blocks.REDSTONE_ORE) || state.is(Blocks.DEEPSLATE_REDSTONE_ORE)
-                || state.is(Blocks.LAPIS_ORE) || state.is(Blocks.DEEPSLATE_LAPIS_ORE)
-                || state.is(Blocks.DIAMOND_ORE) || state.is(Blocks.DEEPSLATE_DIAMOND_ORE)
-                || state.is(Blocks.EMERALD_ORE) || state.is(Blocks.DEEPSLATE_EMERALD_ORE)
-                || state.is(Blocks.NETHER_GOLD_ORE) || state.is(Blocks.NETHER_QUARTZ_ORE)
-                || state.is(Blocks.ANCIENT_DEBRIS);
-    }
-
     /** 壁挂火把：贴在「区域之外、以后不会挖掉」的墙上 */
-    private void placeWallTorch(ServerLevel level, BlockPos pos, Set<BlockPos> remaining, BlockPos[] area) {
+    private static void placeWallTorch(ServerLevel level, BlockPos pos, Set<BlockPos> remaining, BlockPos[] area) {
         if (!level.getBlockState(pos).isAir()) {
             return;
         }
@@ -1607,12 +1162,6 @@ public class MineBehavior extends Behavior<EntityMaid> {
                     .setValue(WallTorchBlock.FACING, dir.getOpposite()));
             return;
         }
-    }
-
-    private static boolean insideArea(BlockPos p, BlockPos[] bounds) {
-        return p.getX() >= bounds[0].getX() - 8 && p.getX() <= bounds[1].getX() + 8
-                && p.getZ() >= bounds[0].getZ() - 8 && p.getZ() <= bounds[1].getZ() + 8
-                && p.getY() >= bounds[0].getY() - 96 && p.getY() <= bounds[1].getY() + 64;
     }
 
     private static boolean inside(BlockPos p, BlockPos[] bounds) {

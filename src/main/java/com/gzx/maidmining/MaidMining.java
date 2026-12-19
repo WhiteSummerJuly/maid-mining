@@ -1,6 +1,7 @@
 package com.gzx.maidmining;
 
 import com.github.tartaricacid.touhoulittlemaid.api.task.IMaidTask;
+import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.gzx.maidmining.MiningTask;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.common.Mod;
@@ -15,7 +16,7 @@ import net.minecraft.world.item.ItemStack;
 /**
  * 女仆矿业 —— 车万女仆附属
  * <p>
- * 让女仆替你螺旋下挖：玩家指定深度，只捡矿物与安山岩，自动插火把。
+ * 分层清理、区域找矿、自主采矿及工作站后勤。
  */
 @Mod(MaidMining.MOD_ID)
 public class MaidMining {
@@ -24,6 +25,21 @@ public class MaidMining {
 
     /** 本 mod 提供的任务实例（全局唯一） */
     public static final IMaidTask MINING_TASK = new MiningTask();
+    public static final IMaidTask AUTO_MINING_TASK = new AutoMiningTask();
+
+    /** 这个女仆是不是在做采矿类的活（区域清理 / 找矿 / 自主） */
+    public static boolean isMiningTask(EntityMaid maid) {
+        if (maid.getTask() == null) {
+            return false;
+        }
+        var uid = maid.getTask().getUid();
+        return MINING_TASK.getUid().equals(uid) || AUTO_MINING_TASK.getUid().equals(uid);
+    }
+
+    /** 是不是「自主采矿」这个独立任务 */
+    public static boolean isAutoTask(EntityMaid maid) {
+        return maid.getTask() != null && AUTO_MINING_TASK.getUid().equals(maid.getTask().getUid());
+    }
 
     /** 物品注册表 */
     public static final DeferredRegister.Items ITEMS = DeferredRegister.createItems(MOD_ID);
@@ -56,6 +72,17 @@ public class MaidMining {
     public static final DeferredItem<net.minecraft.world.item.BlockItem> MINING_STATION_ITEM =
             ITEMS.registerSimpleBlockItem(MINING_STATION);
 
+    /** 自主采矿站：给「自主采矿」任务用的独立工作站 */
+    public static final net.neoforged.neoforge.registries.DeferredBlock<net.minecraft.world.level.block.Block> AUTO_STATION =
+            BLOCKS.register("auto_mining_station", () -> new com.gzx.maidmining.block.AutoStationBlock(
+                    net.minecraft.world.level.block.state.BlockBehaviour.Properties.of()
+                            .mapColor(net.minecraft.world.level.material.MapColor.STONE)
+                            .strength(3.5F)
+                            .requiresCorrectToolForDrops()));
+
+    public static final DeferredItem<net.minecraft.world.item.BlockItem> AUTO_STATION_ITEM =
+            ITEMS.registerSimpleBlockItem(AUTO_STATION);
+
     /** 方块实体注册表 */
     public static final net.neoforged.neoforge.registries.DeferredRegister<net.minecraft.world.level.block.entity.BlockEntityType<?>> BLOCK_ENTITIES =
             net.neoforged.neoforge.registries.DeferredRegister.create(net.minecraft.core.registries.Registries.BLOCK_ENTITY_TYPE, MOD_ID);
@@ -76,7 +103,7 @@ public class MaidMining {
     public static final DeferredItem<Item> MINING_GOHEI =
             ITEMS.registerItem("mining_gohei", MiningGoheiItem::new, new Item.Properties().stacksTo(1));
 
-    public MaidMining(IEventBus modBus) {
+    public MaidMining(IEventBus modBus, net.neoforged.fml.ModContainer container) {
         ITEMS.register(modBus);
         MENUS.register(modBus);
         BLOCK_ENTITIES.register(modBus);
@@ -94,7 +121,7 @@ public class MaidMining {
 
         net.neoforged.neoforge.common.NeoForge.EVENT_BUS.addListener(MaidMining::onMaidDeath);
         modBus.addListener(this::registerPayloads);
-        onRegisterConfig(modBus);
+        container.registerConfig(net.neoforged.fml.config.ModConfig.Type.COMMON, MaidMiningConfig.SPEC);
         modBus.addListener(this::addCreative);
         LOGGER.info("女仆矿业加载中……");
     }
@@ -110,9 +137,18 @@ public class MaidMining {
                     .displayItems((params, output) -> {
                         output.accept(MINING_GOHEI.get());
                         output.accept(MINING_STATION_ITEM.get());
+                        output.accept(AUTO_STATION_ITEM.get());
                         output.accept(MINING_BADGE.get());
                     })
                     .build());
+
+    public static final net.neoforged.neoforge.registries.DeferredHolder<
+            net.minecraft.world.level.block.entity.BlockEntityType<?>,
+            net.minecraft.world.level.block.entity.BlockEntityType<com.gzx.maidmining.block.AutoStationBlockEntity>> AUTO_STATION_BE =
+            BLOCK_ENTITIES.register("auto_mining_station",
+                    () -> net.minecraft.world.level.block.entity.BlockEntityType
+                            .Builder.of(com.gzx.maidmining.block.AutoStationBlockEntity::new, AUTO_STATION.get())
+                            .build(null));
 
 
     /** 调试日志：默认不打，配置里 debugLogs=true 才输出 */
@@ -127,7 +163,7 @@ public class MaidMining {
             return;
         }
         // 只在「采矿」任务期间免伤
-        if (maid.getTask() == null || !MINING_TASK.getUid().equals(maid.getTask().getUid())) {
+        if (!isMiningTask(maid)) {
             return;
         }
         var src = event.getSource();
@@ -152,7 +188,7 @@ public class MaidMining {
     private static void onMaidDamage(
             com.github.tartaricacid.touhoulittlemaid.api.event.MaidDamageEvent event) {
         if (immuneFor(event.getMaid())) {
-            LOGGER.info("[debug] 挡住伤害（MaidDamage）：{}", event.getSource().getMsgId());
+            debug("[debug] 挡住伤害（MaidDamage）：{}", event.getSource().getMsgId());
             event.setCanceled(true);
         }
     }
@@ -160,14 +196,14 @@ public class MaidMining {
     private static void onMaidHurt(
             com.github.tartaricacid.touhoulittlemaid.api.event.MaidHurtEvent event) {
         if (immuneFor(event.getMaid())) {
-            LOGGER.info("[debug] 挡住伤害（MaidHurt）：{}", event.getSource().getMsgId());
+            debug("[debug] 挡住伤害（MaidHurt）：{}", event.getSource().getMsgId());
             event.setCanceled(true);
         }
     }
 
     private static boolean immuneFor(
             com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid maid) {
-        if (maid.getTask() == null || !MINING_TASK.getUid().equals(maid.getTask().getUid())) {
+        if (!isMiningTask(maid)) {
             return false;
         }
         return true;
@@ -179,14 +215,6 @@ public class MaidMining {
                 com.gzx.maidmining.net.StationStatusPayload.CODEC,
                 (payload, context) -> context.enqueueWork(
                         () -> com.gzx.maidmining.client.StationStatusCache.put(payload.pos(), payload.lines())));
-    }
-
-    private static void onRegisterConfig(net.neoforged.bus.api.IEventBus modBus) {
-        modBus.addListener((net.neoforged.fml.event.lifecycle.FMLCommonSetupEvent e) ->
-                e.enqueueWork(() -> net.neoforged.fml.ModList.get()
-                        .getModContainerById(MOD_ID)
-                        .ifPresent(c -> c.registerConfig(
-                                net.neoforged.fml.config.ModConfig.Type.COMMON, MaidMiningConfig.SPEC))));
     }
 
     private void addCreative(net.neoforged.neoforge.event.BuildCreativeModeTabContentsEvent event) {

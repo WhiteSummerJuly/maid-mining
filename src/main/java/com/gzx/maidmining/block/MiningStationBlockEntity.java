@@ -28,18 +28,40 @@ public class MiningStationBlockEntity extends BlockEntity {
 
     private final ItemStackHandler inventory = new ItemStackHandler(1) {
         @Override
+        public boolean isItemValid(int slot, ItemStack stack) {
+            return stack.is(com.gzx.maidmining.MaidMining.MINING_GOHEI.get());
+        }
+
+        @Override
         protected void onContentsChanged(int slot) {
-            // 往工作站里放/换御币 = 要开工了 → 自动解除停工
-            if (slot == SLOT_GOHEI && !getStackInSlot(SLOT_GOHEI).isEmpty() && paused) {
-                paused = false;
-                com.gzx.maidmining.MaidMining.LOGGER.info("[同步] 工作站放入御币 → 自动复工");
-            }
             setChanged();
         }
     };
 
     /** 是否整体停工（一站一起停） */
     private boolean paused = false;
+    // 绑定到具体方块实体。拆站掉落的物品不继承此编号。
+    private UUID stationId = UUID.randomUUID();
+    private boolean upgradedStation;
+    private boolean saveStationId;
+
+    @Override
+    public void onLoad() {
+        super.onLoad();
+        // 读旧区块 NBT 时可能还没有 Level，在区块挂载后再标记存盘。
+        if (saveStationId && level != null && !level.isClientSide()) {
+            setChanged();
+            saveStationId = false;
+        }
+    }
+
+    public UUID stationId() { return stationId; }
+    public boolean acceptsLegacyBinding() { return upgradedStation; }
+
+    /** 是不是「自主采矿站」的方块实体（子类覆盖成 true） */
+    public boolean isAutoStation() {
+        return false;
+    }
 
     public boolean paused() {
         return paused;
@@ -54,7 +76,17 @@ public class MiningStationBlockEntity extends BlockEntity {
     private final Map<UUID, String> maids = new Object2ObjectOpenHashMap<>();
 
     public MiningStationBlockEntity(BlockPos pos, BlockState state) {
-        super(com.gzx.maidmining.MaidMining.MINING_STATION_BE.get(), pos, state);
+        this(com.gzx.maidmining.MaidMining.MINING_STATION_BE.get(), pos, state);
+    }
+
+    /**
+     * 子类（自主采矿站）必须传自己的类型。
+     * <p>BlockEntity 的构造会校验「类型 ↔ 方块」是否匹配，传错就直接崩。</p>
+     */
+    protected MiningStationBlockEntity(
+            net.minecraft.world.level.block.entity.BlockEntityType<?> type,
+            BlockPos pos, BlockState state) {
+        super(type, pos, state);
     }
 
     public ItemStackHandler inventory() {
@@ -99,6 +131,7 @@ public class MiningStationBlockEntity extends BlockEntity {
     @Override
     public CompoundTag getUpdateTag(HolderLookup.Provider registries) {
         CompoundTag tag = new CompoundTag();
+        tag.putUUID("MiningStationId", stationId);
         tag.put("Inventory", inventory.serializeNBT(registries));
         tag.putBoolean("Paused", paused);
         return tag;
@@ -107,6 +140,8 @@ public class MiningStationBlockEntity extends BlockEntity {
     @Override
     protected void saveAdditional(CompoundTag tag, HolderLookup.Provider registries) {
         super.saveAdditional(tag, registries);
+        tag.putUUID("MiningStationId",stationId);
+        if (upgradedStation) tag.putBoolean("MiningStationUpgraded",true);
         tag.put("Inventory", inventory.serializeNBT(registries));
         tag.putBoolean("Paused", paused);
     }
@@ -114,6 +149,14 @@ public class MiningStationBlockEntity extends BlockEntity {
     @Override
     protected void loadAdditional(CompoundTag tag, HolderLookup.Provider registries) {
         super.loadAdditional(tag, registries);
+        if (tag.hasUUID("MiningStationId")) {
+            stationId = tag.getUUID("MiningStationId");
+            upgradedStation = tag.getBoolean("MiningStationUpgraded");
+        } else if (tag.contains("Inventory") && tag.contains("Paused")) {
+            // 兼容旧版已保存的工作站。新放置的方块不自动认领无编号的旧任务。
+            upgradedStation = true;
+            saveStationId = true;
+        }
         paused = tag.getBoolean("Paused");
         if (tag.contains("Inventory")) {
             inventory.deserializeNBT(registries, tag.getCompound("Inventory"));

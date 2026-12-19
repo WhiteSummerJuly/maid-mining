@@ -18,6 +18,7 @@ public class StationScreen extends AbstractContainerScreen<StationMenu> {
     private static final int LINE_H = 10;
 
     private int page = 0;
+    private Button pauseButton;
 
     public StationScreen(StationMenu menu, Inventory inv, Component title) {
         super(menu, inv, title);
@@ -33,11 +34,10 @@ public class StationScreen extends AbstractContainerScreen<StationMenu> {
                 .bounds(this.leftPos + 8, this.topPos + 34, 160, 18).build());
         addRenderableWidget(Button.builder(Component.literal("重新发放工作区"), b -> send(1))
                 .bounds(this.leftPos + 8, this.topPos + 52, 160, 18).build());
-        boolean paused = this.menu.data().get(2) != 0;
-        addRenderableWidget(Button.builder(Component.literal(paused ? "复工（当前停工中）" : "一键停工"),
-                        b -> send(2))
-                .bounds(this.leftPos + 8, this.topPos + 70, 160, 18).build());
-
+        pauseButton = addRenderableWidget(Button.builder(Component.empty(), b -> {
+            send(this.menu.data().get(2) != 0 ? 3 : 2);
+        }).bounds(this.leftPos + 8, this.topPos + 70, 160, 18).build());
+        updatePauseLabel();
         // 翻页箭头
         addRenderableWidget(Button.builder(Component.literal("<"), b -> {
                     if (page > 0) {
@@ -47,6 +47,17 @@ public class StationScreen extends AbstractContainerScreen<StationMenu> {
                 .bounds(this.leftPos + 118, this.topPos + 92, 18, 12).build());
         addRenderableWidget(Button.builder(Component.literal(">"), b -> page++)
                 .bounds(this.leftPos + 150, this.topPos + 92, 18, 12).build());
+    }
+
+    private void updatePauseLabel() {
+        String label = this.menu.data().get(2) != 0 ? "复工（当前停工中）" : "一键停工";
+        if (!pauseButton.getMessage().getString().equals(label)) pauseButton.setMessage(Component.literal(label));
+    }
+
+    @Override
+    protected void containerTick() {
+        super.containerTick();
+        updatePauseLabel();
     }
 
     private void send(int id) {

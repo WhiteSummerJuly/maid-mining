@@ -1,0 +1,5 @@
+{
+  "variants": {
+    "": { "model": "maidmining:block/auto_mining_station" }
+  }
+}
